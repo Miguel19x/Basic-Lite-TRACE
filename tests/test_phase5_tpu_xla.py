@@ -558,3 +558,136 @@ def test_tpu_kaggle_notebook_pins_torch_constraint() -> None:
     assert "-c /tmp/torch_constraint.txt" in cell1
     assert "pip" in cell1
 
+
+class _ByteTokenizer:
+    """Tokenizador determinista byte-level para verificar máscaras SFT multi-turno."""
+
+    eos_token_id = 259
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        del add_special_tokens
+        return list(text.encode("utf-8"))
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return 259 if token == "<|eot_id|>" else -1
+
+
+def test_build_tool_response_loss_mask_masks_all_multiturn_spans() -> None:
+    from scripts.train_phase5_sft_grpo import build_tool_response_loss_mask
+
+    tok = _ByteTokenizer()
+    prompt_ids = tok.encode("Prompt: ")
+    turn1 = '<think>step 1</think><tool_call>{"tool":"read_file","args":{"path":"a.txt"}}</tool_call>'
+    resp1 = '<tool_response>{"ok":false,"error":"not found"}</tool_response>'
+    turn2 = '<think>step 2</think><tool_call>{"tool":"calc","args":{"expr":"6*7"}}</tool_call>'
+    resp2 = '<tool_response>{"ok":true,"result":"42"}</tool_response>'
+    turn3 = "<think>done</think><answer>42</answer>"
+    target = f"{turn1}{resp1}{turn2}{resp2}{turn3}"
+
+    ids, p_len, mask = build_tool_response_loss_mask(tok, prompt_ids, target, max_seq_len=512)
+
+    expected_ids = (
+        prompt_ids
+        + tok.encode(turn1)
+        + tok.encode(resp1)
+        + tok.encode(turn2)
+        + tok.encode(resp2)
+        + tok.encode(turn3)
+        + [tok.eos_token_id]
+    )
+    expected_mask = (
+        [0] * len(prompt_ids)
+        + [1] * len(tok.encode(turn1))
+        + [0] * len(tok.encode(resp1))
+        + [1] * len(tok.encode(turn2))
+        + [0] * len(tok.encode(resp2))
+        + [1] * len(tok.encode(turn3))
+        + [1]
+    )
+    assert p_len == len(prompt_ids)
+    assert ids == expected_ids
+    assert mask == expected_mask
+
+
+def test_should_skip_zero_variance_grpo_step_detects_flat_advantages() -> None:
+    from scripts.train_phase5_sft_grpo import should_skip_zero_variance_grpo_step
+
+    assert should_skip_zero_variance_grpo_step([0.0, 0.0, 0.0, 0.0]) is True
+    assert should_skip_zero_variance_grpo_step([1.2, -0.4, -0.4, -0.4]) is False
+
+
+def test_evaluate_4domains_c3_agent_loop_recovers_across_multiple_turns() -> None:
+    from trace.eval.bench_4domains import BenchmarkTask, GenerationResult, evaluate_4domains
+
+    class _MultiTurnRecoveryBackend:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(
+            self,
+            prompt: str,
+            *,
+            max_new_tokens: int,
+            json_constrained: bool = False,
+        ) -> GenerationResult:
+            del max_new_tokens, json_constrained
+            self.calls += 1
+            if self.calls == 1:
+                text = (
+                    '<think>try missing file</think>'
+                    '<tool_call>{"tool": "read_file", "args": {"path": "missing.txt"}}</tool_call>'
+                )
+            elif self.calls == 2:
+                assert "<tool_response>" in prompt
+                text = (
+                    '<think>recover with real file</think>'
+                    '<tool_call>{"tool": "read_file", "args": {"path": "data.txt"}}</tool_call>'
+                )
+            elif self.calls == 3:
+                assert "42" in prompt
+                text = (
+                    '<think>multiply value</think>'
+                    '<tool_call>{"tool": "calc", "args": {"expr": "42 * 2"}}</tool_call>'
+                )
+            else:
+                assert "84" in prompt
+                text = "<think>verified result</think><answer>84</answer>"
+            return GenerationResult(text=text, tokens_generated=len(text.split()))
+
+    task = BenchmarkTask(
+        task_id="agent_loop_recovery_1",
+        domain="code_terminal",
+        subtask="multi_turn_recovery",
+        prompt="Read `data.txt` and multiply its value by 2.",
+        expected_answer="84",
+        sandbox_files={"data.txt": "VALUE=42\n"},
+    )
+    backend = _MultiTurnRecoveryBackend()
+    report = evaluate_4domains(
+        backend,
+        conditions=("C3",),
+        tasks=[task],
+        max_new_tokens=96,
+        tir_protocol="agent_loop",
+    )
+
+    c3 = report["conditions"]["C3"]
+    assert backend.calls == 4
+    assert c3["overall_em"] == 1.0
+    row = c3["per_task"][0]
+    assert row["passed"] is True
+    assert row["valid_json_calls"] == 3
+    assert row["total_json_calls"] == 3
+    assert row["think_tokens"] > 0
+    assert row["tokens_used"] > 0
+    assert row["tool_result"] is not None
+    assert row["tool_result"]["ok"] is True
+
+
+def test_run_bench_4b_cli_accepts_tir_protocol_agent_loop() -> None:
+    from scripts.run_bench_4b import parse_args
+
+    args = parse_args(["--model", "m.bin", "--tokenizer", "t.bin", "--tir-protocol", "agent_loop"])
+    assert args.tir_protocol == "agent_loop"
+
+

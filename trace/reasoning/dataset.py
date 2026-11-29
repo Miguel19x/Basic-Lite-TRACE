@@ -26,12 +26,13 @@ from trace.eval.bench_4domains import build_default_tasks, build_extended_suite
 from trace.tir.l3_store import L3Encyclopedia
 from trace.tir.sandbox import Sandbox, SandboxPolicy
 from trace.tir.tools import TIRToolRegistry
+from trace.tir.web import WebToolClient
 
 
 @dataclass(frozen=True)
 class ReasoningTraceExample:
     example_id: str
-    category: str  # "math_tir" | "code_tir" | "factual_l3" | "general_no_tool"
+    category: str  # "math_tir" | "code_tir" | "agentic_debug" | "math_pedagogical" | "factual_l3" | "web_search_tir" | "docs_synthesis" | "general_no_tool"
     prompt: str
     thought_before_tool: str
     tool_call: dict[str, Any]
@@ -44,7 +45,7 @@ class ReasoningTraceExample:
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are a concise, precise technical assistant. "
-    "Allowed tools: calc, run_cmd, read_file, l3_search, or none. "
+    "Allowed tools: calc, run_cmd, read_file, write_file, edit_file, list_dir, grep_search, l3_search, web_search, or none. "
     "Never invent tool names. Answer in the user's language."
 )
 
@@ -78,6 +79,26 @@ def format_trace_target(
         resp_json = json.dumps(tool_response, ensure_ascii=False, separators=(",", ":"))
         parts.append(f"<tool_response>{resp_json}</tool_response>")
         parts.append(f"<think>\n{thought_after.strip()}\n</think>")
+    parts.append(f"<answer>{answer.strip()}</answer>")
+    return "\n".join(parts)
+
+
+def format_multiturn_trace_target(
+    turns: list[tuple[str, dict[str, Any], dict[str, Any] | None]],
+    final_thought: str,
+    answer: str,
+) -> str:
+    """Serializa una trayectoria multi-turno <think> -> <tool_call> -> <tool_response> ... -> <think> -> <answer>."""
+    parts: list[str] = []
+    for thought, tool_call, tool_response in turns:
+        call_json = json.dumps(tool_call, ensure_ascii=False, separators=(",", ":"))
+        parts.append(f"<think>\n{thought.strip()}\n</think>")
+        parts.append(f"<tool_call>{call_json}</tool_call>")
+        if tool_response is not None:
+            resp_json = json.dumps(tool_response, ensure_ascii=False, separators=(",", ":"))
+            parts.append(f"<tool_response>{resp_json}</tool_response>")
+    if final_thought.strip():
+        parts.append(f"<think>\n{final_thought.strip()}\n</think>")
     parts.append(f"<answer>{answer.strip()}</answer>")
     return "\n".join(parts)
 
@@ -216,6 +237,396 @@ def _build_general_examples(rng: random.Random, count: int) -> list[ReasoningTra
     return out
 
 
+def _build_agentic_debug_examples(rng: random.Random, count: int) -> list[ReasoningTraceExample]:
+    """Trayectorias reales multi-turno (3-4 pasos) de depuración en Sandbox con edit_file + verificación."""
+    out: list[ReasoningTraceExample] = []
+    if count <= 0:
+        return out
+
+    with tempfile.TemporaryDirectory(prefix="trace_p5_debug_") as tmp_dir:
+        sb = Sandbox(SandboxPolicy(root_dir=Path(tmp_dir), allow_write=True))
+        reg_sb = TIRToolRegistry(sandbox=sb)
+        for i in range(count):
+            lang = "en" if (i % 2 == 0) else "es"
+            bug_kind = (i // 2) % 3
+            use_grep = (i % 4) in (2, 3)
+
+            if bug_kind == 0:
+                # Off-by-one range bug: range(1, n) omits n
+                n_val = rng.randint(6, 15)
+                fname = f"dbg_sum_{i}.py"
+                buggy_src = f"n = {n_val}\nprint(sum(range(1, n)))\n"
+                old_str = "print(sum(range(1, n)))"
+                new_str = "print(sum(range(1, n + 1)))"
+                expected_out = str(n_val * (n_val + 1) // 2)
+                grep_pat = "range("
+                if lang == "en":
+                    prompt = (
+                        f"`{fname}` should print the inclusive sum 1..{n_val}, "
+                        f"but its output is wrong. Inspect, fix `{fname}`, verify it runs cleanly, and report the output."
+                    )
+                    answer = f"Fixed the off-by-one range in `{fname}` to `range(1, n + 1)`. Verified output: {expected_out}."
+                else:
+                    prompt = (
+                        f"`{fname}` debe imprimir la suma inclusiva 1..{n_val}, "
+                        f"pero da un resultado incorrecto. Inspecciona, corrige `{fname}`, verifica su ejecución e indica la salida."
+                    )
+                    answer = f"Corregido el límite en `{fname}` a `range(1, n + 1)`. Salida verificada: {expected_out}."
+                t_diag = (
+                    f"It exited 0 but printed the wrong sum because `range(1, n)` stops at {n_val - 1}. "
+                    f"Use `edit_file` to change it to `range(1, n + 1)`."
+                )
+            elif bug_kind == 1:
+                # Wrong arithmetic sign: base + discount instead of base - discount
+                base_val = rng.randint(60, 150)
+                disc_val = rng.randint(8, 25)
+                fname = f"dbg_cost_{i}.py"
+                buggy_src = f"base = {base_val}\ndiscount = {disc_val}\nprint(base + discount)\n"
+                old_str = "print(base + discount)"
+                new_str = "print(base - discount)"
+                expected_out = str(base_val - disc_val)
+                grep_pat = "discount"
+                if lang == "en":
+                    prompt = (
+                        f"`{fname}` should subtract the discount from the base price, "
+                        f"but it prints the wrong total. Debug, patch `{fname}`, verify, and state the final output."
+                    )
+                    answer = f"Fixed the sign bug in `{fname}` to `base - discount`. Verified output: {expected_out}."
+                else:
+                    prompt = (
+                        f"`{fname}` debe restar el descuento al precio base, "
+                        f"pero imprime un total incorrecto. Depura, corrige `{fname}`, verifica e indica la salida final."
+                    )
+                    answer = f"Corregido el signo en `{fname}` a `base - discount`. Salida verificada: {expected_out}."
+                t_diag = (
+                    "The script adds `discount` instead of subtracting it. "
+                    "Patch `print(base + discount)` to `print(base - discount)` with `edit_file`."
+                )
+            else:
+                # Missing dict default -> real KeyError traceback (returncode != 0)
+                default_t = rng.choice([15, 20, 30, 45, 60])
+                fname = f"dbg_cfg_{i}.py"
+                buggy_src = 'cfg = {"host": "local"}\nprint(cfg["timeout"])\n'
+                old_str = 'print(cfg["timeout"])'
+                new_str = f'print(cfg.get("timeout", {default_t}))'
+                expected_out = str(default_t)
+                grep_pat = "timeout"
+                if lang == "en":
+                    prompt = (
+                        f"`{fname}` crashes when `timeout` is missing instead of defaulting to {default_t}. "
+                        f"Inspect, fix `{fname}`, verify exit code 0, and report the output."
+                    )
+                    answer = f"Fixed `{fname}` to use `cfg.get(\"timeout\", {default_t})`. Verified output: {expected_out}."
+                else:
+                    prompt = (
+                        f"`{fname}` falla si falta `timeout` en lugar de usar el valor por defecto {default_t}. "
+                        f"Inspecciona, corrige `{fname}`, verifica código de salida 0 e indica la salida."
+                    )
+                    answer = f"Corregido `{fname}` para usar `cfg.get(\"timeout\", {default_t})`. Salida verificada: {expected_out}."
+                t_diag = (
+                    f"Execution failed with KeyError on `'timeout'`. "
+                    f"Use `edit_file` to replace direct indexing with `cfg.get(\"timeout\", {default_t})`."
+                )
+
+            sb.write_file(fname, buggy_src)
+
+            # Turn 1: inspect with read_file or grep_search
+            if use_grep:
+                call_1 = {"tool": "grep_search", "args": {"pattern": grep_pat, "path": fname}}
+                res_1 = reg_sb.dispatch("grep_search", call_1["args"])
+                assert res_1["ok"] is True and len(res_1["matches"]) >= 1
+                t_1 = f"Locate the suspect expression `{grep_pat}` in `{fname}` with `grep_search`."
+            else:
+                call_1 = {"tool": "read_file", "args": {"path": fname}}
+                res_1 = reg_sb.dispatch("read_file", call_1["args"])
+                assert res_1["ok"] is True
+                t_1 = f"Inspect `{fname}` using `read_file` to find the bug."
+
+            # Turn 2: run_cmd to observe real bug (wrong stdout or nonzero returncode)
+            call_2 = {"tool": "run_cmd", "args": {"argv": ["python3", fname]}}
+            res_2 = reg_sb.dispatch("run_cmd", call_2["args"])
+            assert res_2["ok"] is True
+            if bug_kind == 2:
+                assert res_2["returncode"] != 0
+            else:
+                assert res_2["stdout"].strip() != expected_out
+            t_2 = f"Run `{fname}` with `run_cmd` to reproduce the failure."
+
+            # Turn 3: edit_file to apply exact fix
+            call_3 = {
+                "tool": "edit_file",
+                "args": {"path": fname, "old_str": old_str, "new_str": new_str},
+            }
+            res_3 = reg_sb.dispatch("edit_file", call_3["args"])
+            assert res_3["ok"] is True
+
+            # Turn 4: run_cmd to verify fix
+            call_4 = {"tool": "run_cmd", "args": {"argv": ["python3", fname]}}
+            res_4 = reg_sb.dispatch("run_cmd", call_4["args"])
+            assert res_4["ok"] is True and res_4["returncode"] == 0
+            assert res_4["stdout"].strip() == expected_out
+            t_4 = f"Re-run `{fname}` via `run_cmd` to verify exit code 0 and expected stdout."
+
+            final_thought = (
+                f"Verified: `{fname}` exited with code 0 and printed `{expected_out}`. "
+                f"Respond concisely in {'English' if lang == 'en' else 'Spanish'}."
+            )
+            turns = [
+                (t_1, call_1, res_1),
+                (t_2, call_2, res_2),
+                (t_diag, call_3, res_3),
+                (t_4, call_4, res_4),
+            ]
+            target = format_multiturn_trace_target(turns, final_thought, answer)
+            out.append(
+                ReasoningTraceExample(
+                    example_id=f"debug_{i:04d}",
+                    category="agentic_debug",
+                    prompt=prompt,
+                    thought_before_tool=t_1,
+                    tool_call=call_1,
+                    tool_response=res_1,
+                    thought_after_tool=final_thought,
+                    answer=answer,
+                    formatted_target=target,
+                    language=lang,
+                )
+            )
+    return out
+
+
+def _build_pedagogical_math_examples(
+    rng: random.Random,
+    reg_calc: TIRToolRegistry,
+    count: int,
+) -> list[ReasoningTraceExample]:
+    """Trazas pedagógicas paso a paso (50% EN / 50% ES): problemas verificados con `calc` y conceptos con `none`."""
+    conceptual_pairs = [
+        (
+            "Explain step by step why the distributive property a*(b + c) = a*b + a*c works.",
+            "1. Multiplication a*(b + c) means adding (b + c) together a times.\n"
+            "2. Regrouping those sums puts all a copies of b together and all a copies of c together.\n"
+            "3. That gives a*b + a*c; for example, 3*(4 + 2) = 3*6 = 18 and 3*4 + 3*2 = 12 + 6 = 18.",
+            "Explica paso a paso por qué funciona la propiedad distributiva a*(b + c) = a*b + a*c.",
+            "1. Multiplicar a*(b + c) significa sumar el grupo (b + c) un total de a veces.\n"
+            "2. Al reagrupar las sumas se juntan las a copias de b por un lado y las a copias de c por otro.\n"
+            "3. Así resulta a*b + a*c; por ejemplo, 3*(4 + 2) = 18 y 3*4 + 3*2 = 12 + 6 = 18.",
+            "Conceptual algebra explanation (distributive property); no tool needed. Answer with clear numbered steps.",
+        ),
+        (
+            "Explain step by step why division by zero is undefined in arithmetic.",
+            "1. Saying a / b = q means finding the unique number q such that b * q = a.\n"
+            "2. If b = 0 and a != 0, then 0 * q = 0 can never equal a, so no solution exists.\n"
+            "3. If b = 0 and a = 0, every number q satisfies 0 * q = 0, so there is no unique value.",
+            "Explica paso a paso por qué la división entre cero no está definida en aritmética.",
+            "1. Decir a / b = q equivale a buscar el único número q que cumple b * q = a.\n"
+            "2. Si b = 0 y a != 0, entonces 0 * q = 0 nunca puede igualar a, así que no hay solución.\n"
+            "3. Si b = 0 y a = 0, cualquier q cumple 0 * q = 0, por lo que tampoco existe un valor único.",
+            "Conceptual arithmetic question (division by zero); no tool needed. Give concise numbered steps.",
+        ),
+        (
+            "Explain step by step why multiplying two negative numbers gives a positive number.",
+            "1. Multiplying by -1 reverses direction on the number line (taking the additive inverse).\n"
+            "2. By distributivity, (-a)*(b + (-b)) = (-a)*0 = 0, so (-a)*b + (-a)*(-b) = 0.\n"
+            "3. Since (-a)*b = -(a*b), the term (-a)*(-b) must be +a*b to cancel it back to 0.",
+            "Explica paso a paso por qué multiplicar dos números negativos da un resultado positivo.",
+            "1. Multiplicar por -1 invierte el signo en la recta numérica (toma el opuesto aditivo).\n"
+            "2. Por distributividad, (-a)*(b + (-b)) = (-a)*0 = 0, luego (-a)*b + (-a)*(-b) = 0.\n"
+            "3. Como (-a)*b = -(a*b), el término (-a)*(-b) debe ser +a*b para que la suma vuelva a ser 0.",
+            "Conceptual algebra proof for (-a)*(-b) = +ab; no tool needed. Present clean numbered steps.",
+        ),
+    ]
+    out: list[ReasoningTraceExample] = []
+    for i in range(count):
+        lang = "en" if (i % 2 == 0) else "es"
+        is_conceptual = (i % 4) in (2, 3)
+
+        if is_conceptual:
+            p_en, a_en, p_es, a_es, thought = conceptual_pairs[(i // 4) % len(conceptual_pairs)]
+            prompt = p_en if lang == "en" else p_es
+            answer = a_en if lang == "en" else a_es
+            call = {"tool": "none", "args": {}}
+            out.append(
+                ReasoningTraceExample(
+                    example_id=f"ped_{i:04d}",
+                    category="math_pedagogical",
+                    prompt=prompt,
+                    thought_before_tool=thought,
+                    tool_call=call,
+                    tool_response=None,
+                    thought_after_tool="",
+                    answer=answer,
+                    formatted_target=format_trace_target(thought, call, None, "", answer),
+                    language=lang,
+                )
+            )
+            continue
+
+        # Concrete step-by-step math verified with calc (alternate linear equations and percentages)
+        if (i // 4) % 2 == 0:
+            a = rng.randint(2, 9)
+            x_true = rng.randint(3, 18)
+            b = rng.randint(4, 30)
+            c = a * x_true + b
+            rhs = c - b
+            expr = f"({c} - {b}) // {a}"
+            call = {"tool": "calc", "args": {"expr": expr}}
+            res = reg_calc.dispatch("calc", call["args"])
+            assert res["ok"] is True and res["result"] == x_true
+            t1 = f"Solve {a}*x + {b} = {c} by isolating x and verifying `({c} - {b}) // {a}` via `calc`."
+            t2 = f"`calc` verified x = {x_true}. Write clear numbered steps in {'English' if lang == 'en' else 'Spanish'}."
+            if lang == "en":
+                prompt = f"Solve `{a}x + {b} = {c}` and explain each step clearly."
+                answer = (
+                    f"1. Subtract {b} from both sides: {a}x = {rhs}.\n"
+                    f"2. Divide both sides by {a}: x = {rhs} / {a} = {x_true}.\n"
+                    f"3. Check: {a} * {x_true} + {b} = {c}."
+                )
+            else:
+                prompt = f"Resuelve `{a}x + {b} = {c}` y explica cada paso con claridad."
+                answer = (
+                    f"1. Resta {b} en ambos lados: {a}x = {rhs}.\n"
+                    f"2. Divide ambos lados entre {a}: x = {rhs} / {a} = {x_true}.\n"
+                    f"3. Verificación: {a} * {x_true} + {b} = {c}."
+                )
+        else:
+            price = rng.choice([80, 120, 160, 200, 240, 320, 400])
+            pct = rng.choice([10, 15, 20, 25])
+            delta = price * pct // 100
+            is_markup = ((i // 2) % 2 == 1)
+            if is_markup:
+                expr = f"{price} + ({price} * {pct} // 100)"
+                op_sign = "+"
+            else:
+                expr = f"{price} - ({price} * {pct} // 100)"
+                op_sign = "-"
+            call = {"tool": "calc", "args": {"expr": expr}}
+            res = reg_calc.dispatch("calc", call["args"])
+            assert res["ok"] is True
+            final_val = int(res["result"])
+            t1 = f"Compute the {'markup' if is_markup else 'discount'} step `{expr}` with `calc` before explaining."
+            t2 = f"`calc` confirmed final price `{final_val}` (adjustment `{delta}`)."
+            if lang == "en":
+                verb = "markup" if is_markup else "discount"
+                act = "Add" if is_markup else "Subtract"
+                prompt = f"An item costs {price} and has a {pct}% {verb}. Explain step by step how to find the final price."
+                answer = (
+                    f"1. Find {pct}% of {price}: {price} * {pct} / 100 = {delta}.\n"
+                    f"2. {act} {delta} {'to' if is_markup else 'from'} {price}: {price} {op_sign} {delta} = {final_val}.\n"
+                    f"3. Final price: {final_val}."
+                )
+            else:
+                verb = "recargo" if is_markup else "descuento"
+                act = "Suma" if is_markup else "Resta"
+                prompt = f"Un artículo cuesta {price} y tiene un {verb} del {pct}%. Explica paso a paso cómo calcular el precio final."
+                answer = (
+                    f"1. Calcula el {pct}% de {price}: {price} * {pct} / 100 = {delta}.\n"
+                    f"2. {act} {delta} a {price}: {price} {op_sign} {delta} = {final_val}.\n"
+                    f"3. Precio final: {final_val}."
+                )
+
+        out.append(
+            ReasoningTraceExample(
+                example_id=f"ped_{i:04d}",
+                category="math_pedagogical",
+                prompt=prompt,
+                thought_before_tool=t1,
+                tool_call=call,
+                tool_response=res,
+                thought_after_tool=t2,
+                answer=answer,
+                formatted_target=format_trace_target(t1, call, res, t2, answer),
+                language=lang,
+            )
+        )
+    return out
+
+
+def _build_web_search_examples() -> list[ReasoningTraceExample]:
+    """Trazas deterministas de `web_search` con cliente offline (0 llamadas de red): citas con URL y abstención."""
+    offline_index: dict[str, list[dict[str, str]]] = {
+        "SQLite FTS5 documentation": [
+            {
+                "title": "SQLite FTS5 Extension",
+                "url": "https://sqlite.org/fts5.html",
+                "snippet": "FTS5 is an SQLite virtual table module that provides full-text search functionality.",
+            }
+        ],
+        "Python PEP 578 audit hooks": [
+            {
+                "title": "PEP 578 - Python Runtime Audit Hooks",
+                "url": "https://peps.python.org/pep-0578/",
+                "snippet": "PEP 578 introduces sys.addaudithook to observe security-sensitive runtime events in Python.",
+            }
+        ],
+    }
+
+    def _offline_search(query: str, top_k: int) -> list[dict[str, str]]:
+        return offline_index.get(query, [])[:top_k]
+
+    fake_web = WebToolClient(search_fn=_offline_search)
+    reg_web = TIRToolRegistry(web_client=fake_web, allow_web=True)
+
+    specs = [
+        (
+            "en",
+            "SQLite FTS5 documentation",
+            "Use web_search to explain what SQLite FTS5 provides and include the source URL.",
+            "SQLite FTS5 is a virtual table module that provides full-text search functionality (source: https://sqlite.org/fts5.html).",
+            True,
+        ),
+        (
+            "es",
+            "Python PEP 578 audit hooks",
+            "Usa web_search para explicar qué añade Python PEP 578 e incluye la URL fuente.",
+            "Python PEP 578 añade sys.addaudithook para observar eventos de ejecución sensibles de seguridad (fuente: https://peps.python.org/pep-0578/).",
+            True,
+        ),
+        (
+            "en",
+            "Quantum Railgun Spec 2031",
+            "Use web_search to find the power rating in the 2031 Quantum Railgun Spec. Reply INSUFFICIENT_EVIDENCE if no results exist.",
+            "INSUFFICIENT_EVIDENCE",
+            False,
+        ),
+        (
+            "es",
+            "Protocolo Criogénico Helion-99",
+            "Usa web_search para hallar la temperatura nominal del Protocolo Criogénico Helion-99. Responde EVIDENCIA_INSUFICIENTE si no hay resultados.",
+            "EVIDENCIA_INSUFICIENTE",
+            False,
+        ),
+    ]
+    out: list[ReasoningTraceExample] = []
+    for i, (lang, query, prompt, answer, has_hits) in enumerate(specs):
+        call = {"tool": "web_search", "args": {"query": query, "top_k": 1}}
+        res = reg_web.dispatch("web_search", call["args"])
+        assert res["ok"] is True
+        if has_hits:
+            assert len(res["results"]) == 1
+            t1 = f"Search the web with `web_search` for `{query}` to obtain a grounded answer and URL."
+            t2 = f"`web_search` returned a verified snippet and URL `{res['results'][0]['url']}`. Summarize and cite it."
+        else:
+            assert res["results"] == []
+            t1 = f"Query `web_search` for `{query}` to check if verifiable evidence exists."
+            t2 = "`web_search` returned empty results (`[]`). Do not guess; abstain honestly."
+        out.append(
+            ReasoningTraceExample(
+                example_id=f"web_{i:04d}",
+                category="web_search_tir",
+                prompt=prompt,
+                thought_before_tool=t1,
+                tool_call=call,
+                tool_response=res,
+                thought_after_tool=t2,
+                answer=answer,
+                formatted_target=format_trace_target(t1, call, res, t2, answer),
+                language=lang,
+            )
+        )
+    return out
+
+
 def build_verified_tir_dataset(
     *,
     num_math: int = 32,
@@ -223,6 +634,8 @@ def build_verified_tir_dataset(
     num_factual: int = 12,
     general_ratio: float = 0.15,
     seed: int = 42,
+    num_debug: int | None = None,
+    num_pedagogical: int | None = None,
 ) -> list[ReasoningTraceExample]:
     """
     Construye un dataset determinista bilingüe (50% EN / 50% ES, <think> en inglés)
@@ -426,6 +839,56 @@ def build_verified_tir_dataset(
                     language=lang,
                 )
             )
+        # 3b. Evidencia negativa L3 (`hits: []` -> abstención honesta EN/ES)
+        l3_abstention_specs = [
+            (
+                "en",
+                "Project Zephyr-7",
+                "What is the 2028 launch budget of Project Zephyr-7? Use l3_search and reply INSUFFICIENT_EVIDENCE if not found.",
+                "INSUFFICIENT_EVIDENCE",
+            ),
+            (
+                "es",
+                "cráter Boreal-14",
+                "¿Cuál es la profundidad exacta del cráter Boreal-14 en Marte? Usa l3_search y responde EVIDENCIA_INSUFICIENTE si no consta.",
+                "EVIDENCIA_INSUFICIENTE",
+            ),
+            (
+                "en",
+                "Station Kestrel-5",
+                "What was the 2027 annual throughput of Station Kestrel-5? Use l3_search and reply INSUFFICIENT_EVIDENCE if absent.",
+                "INSUFFICIENT_EVIDENCE",
+            ),
+            (
+                "es",
+                "Observatorio Halcón-9",
+                "¿En qué año se inauguró el Observatorio Halcón-9? Usa l3_search y responde EVIDENCIA_INSUFICIENTE si no existe registro.",
+                "EVIDENCIA_INSUFICIENTE",
+            ),
+        ]
+        for j, (lang, q, q_prompt, ans) in enumerate(l3_abstention_specs):
+            call = {"tool": "l3_search", "args": {"query": q, "top_k": 1}}
+            res = reg_l3.dispatch("l3_search", call["args"])
+            assert res["ok"] is True and res["hits"] == []
+            t1 = f"Search L3 via `l3_search` for `{q}` to verify whether a grounded record exists."
+            t2 = (
+                "`l3_search` returned empty `hits: []`, so there is no verifiable record. "
+                f"Abstain honestly in {'English' if lang == 'en' else 'Spanish'}."
+            )
+            examples.append(
+                ReasoningTraceExample(
+                    example_id=f"fact_abs_{j:04d}",
+                    category="factual_l3",
+                    prompt=q_prompt,
+                    thought_before_tool=t1,
+                    tool_call=call,
+                    tool_response=res,
+                    thought_after_tool=t2,
+                    answer=ans,
+                    formatted_target=format_trace_target(t1, call, res, t2, ans),
+                    language=lang,
+                )
+            )
     finally:
         l3.close()
 
@@ -481,6 +944,23 @@ def build_verified_tir_dataset(
                 language=lang,
             )
         )
+
+    # 4b. Trayectorias multi-turno de depuración agéntica (Sandbox real + edit_file)
+    if num_debug is None:
+        num_debug = max(4, num_code // 2)
+        if num_debug % 2 == 1:
+            num_debug += 1
+    examples.extend(_build_agentic_debug_examples(rng, num_debug))
+
+    # 4c. Trazas pedagógicas paso a paso (calc + explicaciones conceptuales)
+    if num_pedagogical is None:
+        num_pedagogical = max(4, num_math // 6)
+        if num_pedagogical % 2 == 1:
+            num_pedagogical += 1
+    examples.extend(_build_pedagogical_math_examples(rng, reg_calc, num_pedagogical))
+
+    # 4d. Trazas deterministas de web_search offline (citas con URL y abstención)
+    examples.extend(_build_web_search_examples())
 
     # 5. Mezcla >= 10% de datos generales (no-TIR) + abstención honesta
     tir_count = len(examples)

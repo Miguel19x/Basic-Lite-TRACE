@@ -317,9 +317,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tir-protocol",
-        choices=["legacy_json", "native_think"],
+        choices=["legacy_json", "native_think", "agent_loop"],
         default="legacy_json",
-        help="Protocolo C3: 'legacy_json' (PDA JSON desde token 0) o 'native_think' (Fase 5 <think>+<tool_call>+<tool_response>)",
+        help=(
+            "Protocolo C3: 'legacy_json' (PDA JSON desde token 0), 'native_think' "
+            "(Fase 5 <think>+<tool_call>+<tool_response>) o 'agent_loop' (bucle multi-turno)"
+        ),
     )
     parser.add_argument("--max-new-tokens", type=int, default=48, help="Presupuesto simétrico de tokens por tarea")
     parser.add_argument("--max-ctx", type=int, default=1024, help="Ventana de contexto máxima")

@@ -8,13 +8,16 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 DEFAULT_ALLOWED_COMMANDS: frozenset[str] = frozenset(
-    {"python3", "gcc", "ls", "cat", "wc", "head", "tail", "grep"}
+    {"python3", "pytest", "gcc", "ls", "cat", "wc", "head", "tail", "grep"}
 )
 FORBIDDEN_PATH_PARTS: frozenset[str] = frozenset({"private", ".git", ".ssh", ".env"})
 
@@ -103,6 +106,112 @@ class Sandbox:
         self._record("write_file", rel_path, True)
         return len(encoded)
 
+    def edit_file(self, rel_path: str, old_str: str, new_str: str) -> dict[str, Any]:
+        target = self.resolve_path(rel_path, for_write=True)
+        if not target.is_file():
+            self._record("edit_file", rel_path, False, "archivo no existe")
+            raise FileNotFoundError(f"Archivo no encontrado en sandbox: {rel_path}")
+        if not old_str:
+            self._record("edit_file", rel_path, False, "old_str vacío")
+            raise ValueError("old_str no puede estar vacío")
+        size = target.stat().st_size
+        if size > self.policy.max_file_bytes:
+            self._record("edit_file", rel_path, False, "excede max_file_bytes")
+            raise SandboxViolationError(f"Archivo demasiado grande ({size} bytes)")
+        content = target.read_text(encoding="utf-8", errors="replace")
+        occurrences = content.count(old_str)
+        if occurrences == 0:
+            self._record("edit_file", rel_path, False, "old_str no encontrado")
+            raise ValueError(f"Subcadena objetivo no encontrada en {rel_path}")
+        if occurrences > 1:
+            self._record("edit_file", rel_path, False, f"old_str ambiguo ({occurrences} coincidencias)")
+            raise ValueError(f"Subcadena objetivo ambigua ({occurrences} coincidencias) en {rel_path}")
+        updated = content.replace(old_str, new_str, 1)
+        encoded = updated.encode("utf-8")
+        if len(encoded) > self.policy.max_file_bytes:
+            self._record("edit_file", rel_path, False, "contenido editado excede max_file_bytes")
+            raise SandboxViolationError("Contenido editado demasiado grande para escribir en sandbox")
+        target.write_bytes(encoded)
+        self._record("edit_file", rel_path, True)
+        return {"path": rel_path, "replaced": 1, "bytes_written": len(encoded)}
+
+    def grep_search(
+        self,
+        pattern: str,
+        rel_path: str = ".",
+        *,
+        max_matches: int = 30,
+        case_sensitive: bool = True,
+    ) -> list[dict[str, Any]]:
+        if not pattern:
+            self._record("grep_search", rel_path, False, "patrón vacío")
+            raise ValueError("El patrón de búsqueda no puede estar vacío")
+        target = self.resolve_path(rel_path, for_write=False)
+        if not target.exists():
+            self._record("grep_search", rel_path, False, "ruta no existe")
+            raise FileNotFoundError(f"Ruta no encontrada en sandbox: {rel_path}")
+        if max_matches <= 0:
+            self._record("grep_search", rel_path, True)
+            return []
+
+        files_to_scan: list[Path] = []
+        if target.is_file():
+            files_to_scan.append(target)
+        else:
+            for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+                dirnames[:] = sorted(d for d in dirnames if d not in FORBIDDEN_PATH_PARTS)
+                base = Path(dirpath)
+                for fname in sorted(filenames):
+                    if fname in FORBIDDEN_PATH_PARTS:
+                        continue
+                    candidate = base / fname
+                    if candidate.is_symlink():
+                        resolved = candidate.resolve()
+                        if not resolved.is_relative_to(self.root):
+                            continue
+                        if any(part in FORBIDDEN_PATH_PARTS for part in resolved.relative_to(self.root).parts):
+                            continue
+                    files_to_scan.append(candidate)
+
+        needle = pattern if case_sensitive else pattern.lower()
+        matches: list[dict[str, Any]] = []
+        for file_path in sorted(files_to_scan, key=lambda p: p.relative_to(self.root).as_posix()):
+            try:
+                if file_path.stat().st_size > self.policy.max_file_bytes:
+                    continue
+                raw = file_path.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw:
+                continue
+            rel_posix = file_path.relative_to(self.root).as_posix()
+            text = raw.decode("utf-8", errors="replace")
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                haystack = line if case_sensitive else line.lower()
+                if needle in haystack:
+                    matches.append({"path": rel_posix, "line": line_no, "text": line[:200]})
+                    if len(matches) >= max_matches:
+                        self._record("grep_search", rel_path, True)
+                        return matches
+
+        self._record("grep_search", rel_path, True)
+        return matches
+
+    def probe_environment(self) -> dict[str, Any]:
+        if sys.platform.startswith("win"):
+            os_name = "windows"
+        elif sys.platform == "darwin":
+            os_name = "macos"
+        else:
+            os_name = "linux"
+        available_bins = sorted(cmd for cmd in self.policy.allowed_commands if shutil.which(cmd) is not None)
+        summary = f"Env: os={os_name} | bins=[{', '.join(available_bins)}]"
+        return {
+            "os": os_name,
+            "available_bins": available_bins,
+            "summary": summary,
+        }
+
     def list_dir(self, rel_path: str = ".") -> list[str]:
         target = self.resolve_path(rel_path, for_write=False)
         if not target.is_dir():
@@ -136,6 +245,7 @@ class Sandbox:
                 self._record("run_cmd", " ".join(argv), False, f"ruta sospechosa en argumento '{arg}'")
                 raise SandboxViolationError(f"Argumento fuera del sandbox: {arg!r}")
 
+        is_windows = sys.platform.startswith("win")
         run_argv = list(argv)
         if cmd == "python3" and len(argv) >= 2:
             # Confinar en tiempo de ejecución vía PEP 578 (sys.addaudithook): bloquea open/os/subprocess/socket fuera de root
@@ -163,15 +273,28 @@ class Sandbox:
                 f"sys.argv = {argv[1:]!r}\n"
                 f"runpy.run_path({str(script_target)!r}, run_name='__main__')\n"
             )
-            run_argv = ["python3", "-c", hook_bootstrap]
+            run_argv = [sys.executable if is_windows else "python3", "-c", hook_bootstrap]
+        elif cmd == "python3" and is_windows:
+            run_argv[0] = sys.executable
 
-        env = {
-            "PATH": "/usr/bin:/bin",
-            "OMP_NUM_THREADS": "2",
-            "HOME": str(self.root),
-            "TMPDIR": str(self.root),
-            "LC_ALL": "C.UTF-8",
-        }
+        if is_windows:
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "OMP_NUM_THREADS": "2",
+                "HOME": str(self.root),
+                "TEMP": str(self.root),
+                "TMP": str(self.root),
+            }
+            if "SystemRoot" in os.environ:
+                env["SystemRoot"] = os.environ["SystemRoot"]
+        else:
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "OMP_NUM_THREADS": "2",
+                "HOME": str(self.root),
+                "TMPDIR": str(self.root),
+                "LC_ALL": "C.UTF-8",
+            }
         self._record("run_cmd", " ".join(argv), True)
         try:
             proc = subprocess.run(

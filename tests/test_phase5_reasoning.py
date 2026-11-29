@@ -280,7 +280,18 @@ def test_kaggle_notebooks_gate_intermediate_cleanup_on_export_success():
 def test_default_system_prompt_declares_valid_tir_tools():
     from trace.reasoning.dataset import DEFAULT_SYSTEM_PROMPT
 
-    for tool_name in ("calc", "run_cmd", "read_file", "l3_search", "none"):
+    for tool_name in (
+        "calc",
+        "run_cmd",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "grep_search",
+        "l3_search",
+        "web_search",
+        "none",
+    ):
         assert tool_name in DEFAULT_SYSTEM_PROMPT
 
 
@@ -309,6 +320,57 @@ def test_verified_tir_dataset_includes_bilingual_long_docs_synthesis_traces():
     assert len(synth_en) >= 2
     assert len(synth_es) >= 2
     assert verify_no_bench4b_leakage(examples) is True
+
+
+def test_verified_tir_dataset_includes_multiturn_agentic_debug_trajectories():
+    examples = build_verified_tir_dataset(num_math=12, num_code=8, num_factual=6, general_ratio=0.15, seed=42)
+    debug_ex = [ex for ex in examples if ex.category == "agentic_debug"]
+    assert len(debug_ex) >= 4
+    en_count = sum(1 for ex in debug_ex if ex.language == "en")
+    es_count = sum(1 for ex in debug_ex if ex.language == "es")
+    assert en_count == es_count
+    for ex in debug_ex:
+        assert '"tool":"edit_file"' in ex.formatted_target
+        assert ex.formatted_target.count("<tool_response>") >= 3
+        assert len(ex.formatted_target) < 2400
+    assert verify_no_bench4b_leakage(examples) is True
+
+
+def test_verified_tir_dataset_includes_pedagogical_step_by_step_math():
+    examples = build_verified_tir_dataset(num_math=24, num_code=8, num_factual=6, general_ratio=0.15, seed=42)
+    ped_ex = [ex for ex in examples if ex.category == "math_pedagogical"]
+    assert len(ped_ex) >= 4
+    en_count = sum(1 for ex in ped_ex if ex.language == "en")
+    es_count = sum(1 for ex in ped_ex if ex.language == "es")
+    assert en_count == es_count
+    assert any(ex.tool_call.get("tool") == "calc" and ex.tool_response and ex.tool_response.get("ok") for ex in ped_ex)
+    assert any(ex.tool_call.get("tool") == "none" for ex in ped_ex)
+    assert all("1." in ex.answer and "2." in ex.answer for ex in ped_ex)
+    assert verify_no_bench4b_leakage(examples) is True
+
+
+def test_verified_tir_dataset_includes_empty_l3_hits_abstention_trace():
+    examples = build_verified_tir_dataset(num_math=12, num_code=8, num_factual=8, general_ratio=0.15, seed=42)
+    empty_l3 = [
+        ex
+        for ex in examples
+        if ex.tool_call.get("tool") == "l3_search" and '"hits":[]' in ex.formatted_target
+    ]
+    assert len(empty_l3) >= 2
+    answers = {ex.answer for ex in empty_l3}
+    assert "INSUFFICIENT_EVIDENCE" in answers
+    assert "EVIDENCIA_INSUFICIENTE" in answers
+    assert verify_no_bench4b_leakage(examples) is True
+
+
+def test_verified_tir_dataset_includes_grounded_web_search_traces():
+    examples = build_verified_tir_dataset(num_math=12, num_code=8, num_factual=8, general_ratio=0.15, seed=42)
+    web_ex = [ex for ex in examples if ex.tool_call.get("tool") == "web_search"]
+    assert len(web_ex) >= 2
+    assert any("https://" in ex.answer for ex in web_ex)
+    assert any(ex.answer in ("INSUFFICIENT_EVIDENCE", "EVIDENCIA_INSUFICIENTE") for ex in web_ex)
+    assert verify_no_bench4b_leakage(examples) is True
+
 
 
 

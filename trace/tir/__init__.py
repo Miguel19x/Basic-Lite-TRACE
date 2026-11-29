@@ -9,6 +9,7 @@
 from trace.tir.l3_store import L3Encyclopedia
 from trace.tir.sandbox import Sandbox, SandboxPolicy, SandboxViolationError
 from trace.tir.tools import TIRToolRegistry, safe_eval_math
+from trace.tir.web import WebToolClient, strip_html_to_text, validate_public_url
 
 __all__ = [
     "L3Encyclopedia",
@@ -16,5 +17,8 @@ __all__ = [
     "SandboxPolicy",
     "SandboxViolationError",
     "TIRToolRegistry",
+    "WebToolClient",
     "safe_eval_math",
+    "strip_html_to_text",
+    "validate_public_url",
 ]

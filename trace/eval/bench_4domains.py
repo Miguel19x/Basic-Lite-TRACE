@@ -42,6 +42,7 @@ from trace.tir.tools import TIRToolRegistry
 Condition = Literal["C1", "C2", "C3"]
 Domain = Literal["code_terminal", "math_logic", "long_docs", "factual"]
 Language = Literal["es", "en"]
+TIRProtocol = Literal["legacy_json", "native_think", "agent_loop"]
 
 
 @dataclass(frozen=True)
@@ -1383,7 +1384,7 @@ def _run_single_task(
     *,
     max_new_tokens: int,
     clock_fn: Callable[[], float] = time.monotonic,
-    tir_protocol: Literal["legacy_json", "native_think"] = "legacy_json",
+    tir_protocol: TIRProtocol = "legacy_json",
 ) -> dict[str, Any]:
     t_start = float(clock_fn())
     with tempfile.TemporaryDirectory(prefix=f"trace_4b_{task.task_id}_") as tmp_dir:
@@ -1449,6 +1450,34 @@ def _run_single_task(
                     think_tokens = count_think_tokens(tool_gen.text) + count_think_tokens(final_gen.text)
                     token_confs = list(tool_gen.token_confidences) + list(final_gen.token_confidences)
                     token_corrs = list(tool_gen.token_correctness) + list(final_gen.token_correctness)
+            elif tir_protocol == "agent_loop":
+                from trace.eval.agent_loop import run_agent_loop
+
+                loop_res = run_agent_loop(
+                    prompt,
+                    backend,
+                    registry,
+                    max_turns=4,
+                    max_new_tokens_per_turn=max(64, max_new_tokens),
+                    reserve_answer_tokens=min(64, max(24, max_new_tokens // 3)),
+                )
+                final_gen = GenerationResult(
+                    text=loop_res.final_text,
+                    tokens_generated=loop_res.tokens_used,
+                )
+                gen_transcript = (
+                    loop_res.transcript[len(prompt) :]
+                    if loop_res.transcript.startswith(prompt)
+                    else loop_res.transcript
+                )
+                tokens_used = loop_res.tokens_used
+                think_tokens = count_think_tokens(gen_transcript)
+                valid_json_calls = len(loop_res.tool_trace)
+                tool_call_tags = len(re.findall(r"<tool_call>", gen_transcript, re.IGNORECASE))
+                total_json_calls = max(valid_json_calls, tool_call_tags)
+                tool_result = loop_res.tool_trace[-1].result if loop_res.tool_trace else None
+                token_confs = []
+                token_corrs = []
             else:
                 # Presupuesto simétrico legacy (Fase 4B): máscara JSON PDA desde el token 0
                 tool_budget = max(16, max_new_tokens // 2)
@@ -1524,7 +1553,7 @@ def evaluate_4domains(
     max_new_tokens: int = 64,
     l3_corpus: list[tuple[str, str, str]] | None = None,
     clock_fn: Callable[[], float] | None = None,
-    tir_protocol: Literal["legacy_json", "native_think"] = "legacy_json",
+    tir_protocol: TIRProtocol = "legacy_json",
 ) -> dict[str, Any]:
     """Ejecuta la matriz simétrica C1-C3 sobre los 4 dominios y devuelve el reporte estructurado."""
     eval_tasks = tasks if tasks is not None else build_default_tasks()

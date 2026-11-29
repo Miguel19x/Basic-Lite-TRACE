@@ -21,6 +21,7 @@ import argparse
 import copy
 import json
 import math
+import re
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -261,6 +262,67 @@ def pad_batch_to_static_length(
                 mask_out[i, :n] = 1.0
 
     return ids_out, mask_out
+
+
+_TOOL_RESPONSE_SPAN_RE = re.compile(r"<tool_response>.*?</tool_response>", re.DOTALL)
+
+
+def build_tool_response_loss_mask(
+    tokenizer: Any,
+    prompt_ids: list[int],
+    target: str,
+    max_seq_len: int,
+    *,
+    stop_id: int | None = None,
+) -> tuple[list[int], int, list[int]]:
+    """
+    Codifica `target` tras `prompt_ids` y enmascara TODOS los bloques
+    `<tool_response>...</tool_response>` a `0`, manteniendo en `1` todos los
+    tokens de `<think>`, `<tool_call>`, `<answer>` y el token final EOS/EOT.
+    """
+    if stop_id is None:
+        eot_id = tokenizer.convert_tokens_to_ids("<|eot_id|>") if hasattr(tokenizer, "convert_tokens_to_ids") else None
+        if isinstance(eot_id, int) and eot_id >= 0:
+            resolved_stop_id: int | None = int(eot_id)
+        elif getattr(tokenizer, "eos_token_id", None) is not None:
+            resolved_stop_id = int(tokenizer.eos_token_id)
+        else:
+            resolved_stop_id = None
+    else:
+        resolved_stop_id = int(stop_id)
+
+    comp_ids: list[int] = []
+    comp_mask: list[int] = []
+    cursor = 0
+    for match in _TOOL_RESPONSE_SPAN_RE.finditer(target):
+        if match.start() > cursor:
+            seg_ids = tokenizer.encode(target[cursor : match.start()], add_special_tokens=False)
+            comp_ids.extend(seg_ids)
+            comp_mask.extend([1] * len(seg_ids))
+        resp_ids = tokenizer.encode(target[match.start() : match.end()], add_special_tokens=False)
+        comp_ids.extend(resp_ids)
+        comp_mask.extend([0] * len(resp_ids))
+        cursor = match.end()
+
+    if cursor < len(target):
+        tail_ids = tokenizer.encode(target[cursor:], add_special_tokens=False)
+        comp_ids.extend(tail_ids)
+        comp_mask.extend([1] * len(tail_ids))
+
+    if resolved_stop_id is not None:
+        comp_ids.append(resolved_stop_id)
+        comp_mask.append(1)
+
+    ids = (list(prompt_ids) + comp_ids)[:max_seq_len]
+    mask = ([0] * len(prompt_ids) + comp_mask)[:max_seq_len]
+    return ids, min(len(prompt_ids), max(0, len(ids) - 1)), mask
+
+
+def should_skip_zero_variance_grpo_step(advantages: list[float], eps: float = 1e-6) -> bool:
+    """Devuelve True si el grupo GRPO tiene ventajas nulas (varianza de recompensa nula)."""
+    if not advantages:
+        return True
+    return all(abs(float(a)) <= eps for a in advantages)
 
 
 def save_xla_or_torch_checkpoint(
@@ -587,29 +649,16 @@ def run_hf_2b_training(
         )
 
     def _encode_sft_with_tool_response_mask(ex: ReasoningTraceExample) -> tuple[list[int], int, list[int]]:
-        """Codifica con plantilla LLaMA-3 y enmascara `<tool_response>...</tool_response>` a 0."""
+        """Codifica con plantilla LLaMA-3 y enmascara todos los `<tool_response>...</tool_response>` a 0."""
         chat_prompt = format_llama3_chat_prompt(ex.prompt)
         p_ids = tokenizer.encode(chat_prompt, add_special_tokens=False)
-        target = ex.formatted_target
-        resp_start = target.find("<tool_response>")
-        resp_end = target.find("</tool_response>")
-        comp_ids: list[int] = []
-        comp_mask: list[int] = []
-        if resp_start != -1 and resp_end != -1 and resp_end > resp_start:
-            end_tag = resp_end + len("</tool_response>")
-            before = tokenizer.encode(target[:resp_start], add_special_tokens=False)
-            middle = tokenizer.encode(target[resp_start:end_tag], add_special_tokens=False)
-            after = tokenizer.encode(target[end_tag:], add_special_tokens=False)
-            comp_ids = before + middle + after + [stop_id]
-            comp_mask = ([1] * len(before)) + ([0] * len(middle)) + ([1] * (len(after) + 1))
-        else:
-            body = tokenizer.encode(target, add_special_tokens=False) + [stop_id]
-            comp_ids = body
-            comp_mask = [1] * len(body)
-
-        ids = (p_ids + comp_ids)[:max_seq_len]
-        mask = ([0] * len(p_ids) + comp_mask)[:max_seq_len]
-        return ids, min(len(p_ids), len(ids) - 1), mask
+        return build_tool_response_loss_mask(
+            tokenizer,
+            p_ids,
+            ex.formatted_target,
+            max_seq_len,
+            stop_id=stop_id,
+        )
 
     # 1. Fase SFT enmascarada con decaimiento coseno + guardrail temprano en paso 160 + guardia de tiempo
     def _sft_step_loss(step: int) -> torch.Tensor:
@@ -657,6 +706,7 @@ def run_hf_2b_training(
 
     # 2. Fase GRPO / RLVR corta verificable (con ejecución real de `calc` si emite `<tool_call>`)
     grpo_metrics: list[dict[str, float]] = []
+    grpo_skipped_zero_var_steps = 0
     reg_calc = TIRToolRegistry()
     tir_examples = [ex for ex in examples if ex.category != "general_no_tool"]
     grpo_static_len = max(2, max_seq_len + grpo_max_new_tokens)
@@ -737,7 +787,8 @@ def run_hf_2b_training(
                 completions.append(comp)
 
             rewards, adv_list = score_group_completions(completions, ex.answer)
-            if all(a == 0.0 for a in adv_list):
+            if should_skip_zero_variance_grpo_step(adv_list):
+                grpo_skipped_zero_var_steps += 1
                 grpo_metrics.append(
                     {"loss": 0.0, "kl_mean": 0.0, "ratio_mean": 1.0, "mean_reward": sum(rewards) / len(rewards)}
                 )
@@ -856,6 +907,7 @@ def run_hf_2b_training(
         "sft_loss_start": losses[0] if losses else 0.0,
         "sft_loss_end": losses[-1] if losses else 0.0,
         "grpo_steps": len(grpo_metrics),
+        "grpo_skipped_zero_var_steps": grpo_skipped_zero_var_steps,
         "grpo_last_metrics": grpo_metrics[-1] if grpo_metrics else {},
         "stopped_early_wall_budget": stopped_early_wall_budget,
         "ternary_sanity_sample": sanity_sample,

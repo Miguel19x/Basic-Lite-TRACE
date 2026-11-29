@@ -18,6 +18,9 @@ extern "C" {
 #endif
 
 #define TRACE_JSON_MAX_DEPTH 16
+#define TRACE_JSON_MAX_ENUM_TOOLS 16
+#define TRACE_JSON_MAX_ENUM_LEN 32
+#define TRACE_JSON_KEY_BUF_LEN 16
 
 typedef enum {
     TRACE_JSON_EXPECT_ROOT_OBJ = 0,
@@ -44,10 +47,24 @@ typedef struct {
     int string_is_key;
     char lit_target[6];
     int lit_pos;
+    /* Extensión Tool-Enum PDA (zero-allocation, compatible ABI al final del struct) */
+    int num_enum_tools;
+    char enum_tools[TRACE_JSON_MAX_ENUM_TOOLS][TRACE_JSON_MAX_ENUM_LEN];
+    int key_buf_len;
+    char key_buf[TRACE_JSON_KEY_BUF_LEN];
+    int expect_tool_value;
+    int in_tool_enum_string;
+    int tool_buf_len;
+    char tool_buf[TRACE_JSON_MAX_ENUM_LEN];
 } TraceJsonGrammar;
 
 size_t trace_json_grammar_sizeof(void);
 void trace_json_grammar_init(TraceJsonGrammar* g);
+int trace_json_grammar_set_tool_enum(
+    TraceJsonGrammar* g,
+    const char* const* allowed_tools,
+    int num_tools
+);
 int trace_json_grammar_is_done(const TraceJsonGrammar* g);
 int trace_json_grammar_advance_bytes(TraceJsonGrammar* g, const uint8_t* bytes, int len);
 int trace_json_grammar_accept_token(TraceJsonGrammar* g, const TraceTokenizer* tok, int32_t token_id);

@@ -21,6 +21,66 @@ void trace_json_grammar_init(TraceJsonGrammar* g) {
     g->depth = 0;
 }
 
+int trace_json_grammar_set_tool_enum(
+    TraceJsonGrammar* g,
+    const char* const* allowed_tools,
+    int num_tools
+) {
+    if (!g) return 0;
+    if (num_tools <= 0) {
+        g->num_enum_tools = 0;
+        g->expect_tool_value = 0;
+        g->in_tool_enum_string = 0;
+        g->tool_buf_len = 0;
+        return 1;
+    }
+    if (!allowed_tools || num_tools > TRACE_JSON_MAX_ENUM_TOOLS) return 0;
+
+    for (int i = 0; i < num_tools; ++i) {
+        if (!allowed_tools[i]) return 0;
+        size_t len = strlen(allowed_tools[i]);
+        if (len == 0 || len >= TRACE_JSON_MAX_ENUM_LEN) return 0;
+    }
+
+    for (int i = 0; i < num_tools; ++i) {
+        size_t len = strlen(allowed_tools[i]);
+        memcpy(g->enum_tools[i], allowed_tools[i], len);
+        g->enum_tools[i][len] = '\0';
+    }
+    g->num_enum_tools = num_tools;
+    g->expect_tool_value = 0;
+    g->in_tool_enum_string = 0;
+    g->tool_buf_len = 0;
+    return 1;
+}
+
+static int tool_enum_has_prefix(const TraceJsonGrammar* g, uint8_t next_ch) {
+    if (g->tool_buf_len < 0 || g->tool_buf_len + 1 >= TRACE_JSON_MAX_ENUM_LEN) return 0;
+    for (int i = 0; i < g->num_enum_tools; ++i) {
+        const char* t = g->enum_tools[i];
+        size_t tlen = strlen(t);
+        if (tlen >= (size_t)(g->tool_buf_len + 1) &&
+            memcmp(t, g->tool_buf, (size_t)g->tool_buf_len) == 0 &&
+            (uint8_t)t[g->tool_buf_len] == next_ch) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int tool_enum_has_exact(const TraceJsonGrammar* g) {
+    if (g->tool_buf_len <= 0) return 0;
+    for (int i = 0; i < g->num_enum_tools; ++i) {
+        const char* t = g->enum_tools[i];
+        size_t tlen = strlen(t);
+        if (tlen == (size_t)g->tool_buf_len &&
+            memcmp(t, g->tool_buf, (size_t)g->tool_buf_len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int trace_json_grammar_is_done(const TraceJsonGrammar* g) {
     return (g && g->state == TRACE_JSON_DONE) ? 1 : 0;
 }
@@ -43,6 +103,15 @@ static int close_container(TraceJsonGrammar* g, uint8_t close_ch) {
 }
 
 static int start_value(TraceJsonGrammar* g, uint8_t c) {
+    if (g->num_enum_tools > 0 && g->expect_tool_value && g->depth == 1) {
+        if (c != '"') return 0;
+        g->string_is_key = 0;
+        g->expect_tool_value = 0;
+        g->in_tool_enum_string = 1;
+        g->tool_buf_len = 0;
+        g->state = TRACE_JSON_IN_STRING;
+        return 1;
+    }
     if (c == '"') {
         g->string_is_key = 0;
         g->state = TRACE_JSON_IN_STRING;
@@ -105,6 +174,8 @@ static int step_byte(TraceJsonGrammar* g, uint8_t c) {
             if (c == '}') return close_container(g, '}');
             if (c == '"') {
                 g->string_is_key = 1;
+                g->key_buf_len = 0;
+                if (g->depth == 1) g->expect_tool_value = 0;
                 g->state = TRACE_JSON_IN_STRING;
                 return 1;
             }
@@ -114,6 +185,8 @@ static int step_byte(TraceJsonGrammar* g, uint8_t c) {
             if (is_json_ws(c)) return 1;
             if (c == '"') {
                 g->string_is_key = 1;
+                g->key_buf_len = 0;
+                if (g->depth == 1) g->expect_tool_value = 0;
                 g->state = TRACE_JSON_IN_STRING;
                 return 1;
             }
@@ -149,13 +222,37 @@ static int step_byte(TraceJsonGrammar* g, uint8_t c) {
 
         case TRACE_JSON_IN_STRING:
             if (c < 0x20) return 0; // Caracteres de control sin escapar prohibidos en JSON
+            if (g->in_tool_enum_string) {
+                if (c == '\\') return 0;
+                if (c == '"') {
+                    if (!tool_enum_has_exact(g)) return 0;
+                    g->in_tool_enum_string = 0;
+                    g->tool_buf_len = 0;
+                    g->state = TRACE_JSON_EXPECT_COMMA_OR_END;
+                    return 1;
+                }
+                if (!tool_enum_has_prefix(g, c)) return 0;
+                g->tool_buf[g->tool_buf_len++] = (char)c;
+                return 1;
+            }
             if (c == '\\') {
+                if (g->string_is_key && g->depth == 1) g->key_buf_len = -1;
                 g->state = TRACE_JSON_IN_STRING_ESC;
                 return 1;
             }
             if (c == '"') {
+                if (g->string_is_key && g->depth == 1) {
+                    g->expect_tool_value = (g->key_buf_len == 4 && memcmp(g->key_buf, "tool", 4) == 0) ? 1 : 0;
+                }
                 g->state = g->string_is_key ? TRACE_JSON_EXPECT_COLON : TRACE_JSON_EXPECT_COMMA_OR_END;
                 return 1;
+            }
+            if (g->string_is_key && g->depth == 1) {
+                if (g->key_buf_len >= 0 && g->key_buf_len < TRACE_JSON_KEY_BUF_LEN) {
+                    g->key_buf[g->key_buf_len++] = (char)c;
+                } else {
+                    g->key_buf_len = -1;
+                }
             }
             return 1;
 

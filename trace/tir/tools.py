@@ -15,6 +15,7 @@ from typing import Any
 
 from trace.tir.l3_store import L3Encyclopedia
 from trace.tir.sandbox import Sandbox, SandboxViolationError
+from trace.tir.web import WebToolClient
 
 _BIN_OPS: dict[type[ast.operator], Any] = {
     ast.Add: operator.add,
@@ -101,16 +102,26 @@ def safe_eval_math(expr: str) -> float | int:
 class TIRToolRegistry:
     """Despachador JSON determinista para llamadas TIR bajo sandbox."""
 
-    def __init__(self, sandbox: Sandbox | None = None, l3_store: L3Encyclopedia | None = None):
+    def __init__(
+        self,
+        sandbox: Sandbox | None = None,
+        l3_store: L3Encyclopedia | None = None,
+        web_client: WebToolClient | None = None,
+        allow_web: bool = False,
+    ):
         self.sandbox = sandbox
         self.l3_store = l3_store
+        self.web_client = web_client
+        self.allow_web = bool(allow_web)
 
     def available_tools(self) -> list[str]:
         tools = ["calc"]
         if self.sandbox is not None:
-            tools.extend(["read_file", "write_file", "list_dir", "run_cmd"])
+            tools.extend(["read_file", "write_file", "edit_file", "grep_search", "list_dir", "run_cmd"])
         if self.l3_store is not None:
             tools.append("l3_search")
+        if self.allow_web and self.web_client is not None:
+            tools.extend(["web_search", "web_fetch"])
         return tools
 
     def dispatch(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -125,6 +136,16 @@ class TIRToolRegistry:
                     return {"ok": False, "error": "L3 store no configurado"}
                 hits = self.l3_store.search(str(args.get("query", "")), top_k=int(args.get("top_k", 3)))
                 return {"ok": True, "hits": hits}
+            if tool_name in ("web_search", "web_fetch"):
+                if not (self.allow_web and self.web_client is not None):
+                    return {"ok": False, "error": f"Herramienta web '{tool_name}' deshabilitada", "blocked": True}
+                if tool_name == "web_search":
+                    results = self.web_client.web_search(str(args.get("query", "")), top_k=int(args.get("top_k", 3)))
+                    return {"ok": True, "results": results}
+                fetched = self.web_client.web_fetch(
+                    str(args.get("url", "")), max_chars=int(args.get("max_chars", 1500))
+                )
+                return {"ok": True, **fetched}
             if self.sandbox is None:
                 return {"ok": False, "error": f"Herramienta '{tool_name}' requiere sandbox activo"}
             if tool_name == "read_file":
@@ -132,6 +153,20 @@ class TIRToolRegistry:
             if tool_name == "write_file":
                 n = self.sandbox.write_file(str(args.get("path", "")), str(args.get("content", "")))
                 return {"ok": True, "bytes_written": n}
+            if tool_name == "edit_file":
+                edited = self.sandbox.edit_file(
+                    str(args.get("path", "")),
+                    str(args.get("old_str", "")),
+                    str(args.get("new_str", "")),
+                )
+                return {"ok": True, **edited}
+            if tool_name == "grep_search":
+                matches = self.sandbox.grep_search(
+                    str(args.get("pattern", "")),
+                    str(args.get("path", ".")),
+                    max_matches=int(args.get("max_matches", 30)),
+                )
+                return {"ok": True, "matches": matches}
             if tool_name == "list_dir":
                 return {"ok": True, "entries": self.sandbox.list_dir(str(args.get("path", ".")))}
             if tool_name == "run_cmd":
