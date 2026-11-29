@@ -580,7 +580,7 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     del optimizer
-    if device.type == "cuda":
+    if backend == "cuda":
         torch.cuda.empty_cache()
 
     sft_best_lora_state = (
@@ -670,7 +670,7 @@ def main(argv: list[str] | None = None) -> None:
                 dpo_opt.step()
                 dpo_opt.zero_grad(set_to_none=True)
         del dpo_opt
-        if device.type == "cuda":
+        if backend == "cuda":
             torch.cuda.empty_cache()
         return metrics_out
 
@@ -821,7 +821,7 @@ def main(argv: list[str] | None = None) -> None:
             rlvr_metrics.append(m)
 
         del rlvr_opt
-        if device.type == "cuda":
+        if backend == "cuda":
             torch.cuda.empty_cache()
 
         if mined_on_policy_pairs and args.on_policy_dpo_max_steps > 0 and _within_wall_budget():
