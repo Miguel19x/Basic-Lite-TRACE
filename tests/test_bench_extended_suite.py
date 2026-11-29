@@ -588,3 +588,81 @@ def test_build_verified_tir_dataset_avoids_bench4b_seed_collision() -> None:
     examples = build_verified_tir_dataset(num_math=360, num_code=2, num_factual=2, seed=5276)
     assert len(examples) > 364
     assert verify_no_bench4b_leakage(examples) is True
+
+
+def test_evaluate_4domains_c3_native_think_injects_tool_response() -> None:
+    seen_prompts: list[str] = []
+    seen_constrained: list[bool] = []
+
+    class _NativeThinkBackend:
+        def generate(self, prompt: str, max_new_tokens: int, json_constrained: bool = False) -> GenerationResult:
+            seen_prompts.append(prompt)
+            seen_constrained.append(json_constrained)
+            if "<tool_response>" not in prompt:
+                return GenerationResult(
+                    text='<think>Use calc.</think>\n<tool_call>{"tool":"calc","args":{"expr":"6 * 7"}}</tool_call>\n<answer>0</answer>',
+                    tokens_generated=20,
+                )
+            return GenerationResult(
+                text="<think>Verified 42.</think>\n<answer>42</answer>",
+                tokens_generated=10,
+            )
+
+    task = BenchmarkTask(
+        task_id="t_native_1",
+        domain="math_logic",
+        subtask="exact_arithmetic",
+        prompt="Compute 6 * 7.",
+        expected_answer="42",
+        language="en",
+    )
+    report = evaluate_4domains(
+        _NativeThinkBackend(),
+        tasks=[task],
+        conditions=("C3",),
+        max_new_tokens=128,
+        tir_protocol="native_think",
+    )
+    c3 = report["conditions"]["C3"]
+    assert c3["overall_em"] == 1.0
+    assert c3["valid_json_tool_calls"] == 1
+    assert seen_constrained == [False, False]
+    assert "<tool_response>" in seen_prompts[1]
+    assert '"result":42' in seen_prompts[1]
+
+
+def test_evaluate_4domains_c3_native_think_skips_turn2_when_tool_is_none() -> None:
+    calls = 0
+
+    class _NoToolBackend:
+        def generate(self, prompt: str, max_new_tokens: int, json_constrained: bool = False) -> GenerationResult:
+            nonlocal calls
+            calls += 1
+            return GenerationResult(
+                text='<think>Direct.</think>\n<tool_call>{"tool":"none","args":{}}</tool_call>\n<answer>DELTA-7492</answer>',
+                tokens_generated=18,
+            )
+
+    task = BenchmarkTask(
+        task_id="t_native_none",
+        domain="long_docs",
+        subtask="needle",
+        prompt="Find key DELTA-7492.",
+        expected_answer="DELTA-7492",
+        language="en",
+    )
+    report = evaluate_4domains(
+        _NoToolBackend(),
+        tasks=[task],
+        conditions=("C3",),
+        max_new_tokens=128,
+        tir_protocol="native_think",
+    )
+    assert calls == 1
+    assert report["conditions"]["C3"]["overall_em"] == 1.0
+
+
+def test_run_bench_4b_cli_accepts_tir_protocol_native_think() -> None:
+    args = parse_args(["--model", "m.bin", "--tokenizer", "t.bin", "--tir-protocol", "native_think"])
+    assert args.tir_protocol == "native_think"
+

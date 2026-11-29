@@ -1383,6 +1383,7 @@ def _run_single_task(
     *,
     max_new_tokens: int,
     clock_fn: Callable[[], float] = time.monotonic,
+    tir_protocol: Literal["legacy_json", "native_think"] = "legacy_json",
 ) -> dict[str, Any]:
     t_start = float(clock_fn())
     with tempfile.TemporaryDirectory(prefix=f"trace_4b_{task.task_id}_") as tmp_dir:
@@ -1405,34 +1406,78 @@ def _run_single_task(
         tool_result: dict[str, Any] | None = None
 
         if condition == "C3":
-            # Presupuesto simétrico: dividimos max_new_tokens entre llamada JSON TIR y respuesta final
-            tool_budget = max(16, max_new_tokens // 2)
-            final_budget = max(16, max_new_tokens - tool_budget)
-            tool_prompt = (
-                f"{prompt}\n\n"
-                f"Herramientas disponibles: {registry.available_tools()}.\n"
-                'Responde con un único objeto JSON: {"tool": "<nombre>", "args": {...}} '
-                'o {"tool": "none", "args": {}}.'
-            )
-            tool_gen = backend.generate(tool_prompt, max_new_tokens=tool_budget, json_constrained=True)
-            total_json_calls += 1
-            parsed_call = _extract_json_object(tool_gen.text)
-            if parsed_call is not None:
-                valid_json_calls += 1
-                tool_name = str(parsed_call.get("tool", "none"))
-                tool_args = parsed_call.get("args", {})
-                if tool_name != "none" and isinstance(tool_args, dict):
-                    tool_result = registry.dispatch(tool_name, tool_args)
-                    prompt = (
-                        f"{prompt}\n\n"
-                        f"Resultado de herramienta `{tool_name}`: {json.dumps(tool_result, ensure_ascii=False)}\n"
-                        "Responde ahora de forma concisa con el resultado final exacto."
-                    )
-            final_gen = backend.generate(prompt, max_new_tokens=final_budget, json_constrained=False)
-            tokens_used = tool_gen.tokens_generated + final_gen.tokens_generated
-            think_tokens = count_think_tokens(tool_gen.text) + count_think_tokens(final_gen.text)
-            token_confs = list(tool_gen.token_confidences) + list(final_gen.token_confidences)
-            token_corrs = list(tool_gen.token_correctness) + list(final_gen.token_correctness)
+            if tir_protocol == "native_think":
+                # Protocolo nativo Fase 5: el modelo piensa (<think>) y emite <tool_call>{...}</tool_call>;
+                # si invoca una herramienta real, se ejecuta en sandbox/calc/L3 y se inyecta <tool_response>.
+                tool_budget = max(32, int(max_new_tokens * 0.65))
+                final_budget = max(32, max_new_tokens - tool_budget)
+                tool_gen = backend.generate(prompt, max_new_tokens=tool_budget, json_constrained=False)
+                total_json_calls += 1
+                parsed_call = _extract_json_object(tool_gen.text)
+                dispatched_real_tool = False
+                if parsed_call is not None:
+                    valid_json_calls += 1
+                    tool_name = str(parsed_call.get("tool", "none"))
+                    tool_args = parsed_call.get("args", {})
+                    if tool_name != "none" and isinstance(tool_args, dict):
+                        tool_result = registry.dispatch(tool_name, tool_args)
+                        dispatched_real_tool = True
+                        end_idx = tool_gen.text.find("</tool_call>")
+                        prefix = (
+                            tool_gen.text[: end_idx + len("</tool_call>")]
+                            if end_idx != -1
+                            else tool_gen.text.strip()
+                        )
+                        resp_json = json.dumps(tool_result, ensure_ascii=False, separators=(",", ":"))
+                        turn2_prompt = (
+                            f"{prompt}\n\n"
+                            f"{prefix}\n"
+                            f"<tool_response>{resp_json}</tool_response>\n"
+                            "Now give the exact final <answer>...</answer> using the <tool_response> above."
+                        )
+                        final_gen = backend.generate(
+                            turn2_prompt, max_new_tokens=final_budget, json_constrained=False
+                        )
+                if not dispatched_real_tool:
+                    final_gen = tool_gen
+                    tokens_used = tool_gen.tokens_generated
+                    think_tokens = count_think_tokens(tool_gen.text)
+                    token_confs = list(tool_gen.token_confidences)
+                    token_corrs = list(tool_gen.token_correctness)
+                else:
+                    tokens_used = tool_gen.tokens_generated + final_gen.tokens_generated
+                    think_tokens = count_think_tokens(tool_gen.text) + count_think_tokens(final_gen.text)
+                    token_confs = list(tool_gen.token_confidences) + list(final_gen.token_confidences)
+                    token_corrs = list(tool_gen.token_correctness) + list(final_gen.token_correctness)
+            else:
+                # Presupuesto simétrico legacy (Fase 4B): máscara JSON PDA desde el token 0
+                tool_budget = max(16, max_new_tokens // 2)
+                final_budget = max(16, max_new_tokens - tool_budget)
+                tool_prompt = (
+                    f"{prompt}\n\n"
+                    f"Herramientas disponibles: {registry.available_tools()}.\n"
+                    'Responde con un único objeto JSON: {"tool": "<nombre>", "args": {...}} '
+                    'o {"tool": "none", "args": {}}.'
+                )
+                tool_gen = backend.generate(tool_prompt, max_new_tokens=tool_budget, json_constrained=True)
+                total_json_calls += 1
+                parsed_call = _extract_json_object(tool_gen.text)
+                if parsed_call is not None:
+                    valid_json_calls += 1
+                    tool_name = str(parsed_call.get("tool", "none"))
+                    tool_args = parsed_call.get("args", {})
+                    if tool_name != "none" and isinstance(tool_args, dict):
+                        tool_result = registry.dispatch(tool_name, tool_args)
+                        prompt = (
+                            f"{prompt}\n\n"
+                            f"Resultado de herramienta `{tool_name}`: {json.dumps(tool_result, ensure_ascii=False)}\n"
+                            "Responde ahora de forma concisa con el resultado final exacto."
+                        )
+                final_gen = backend.generate(prompt, max_new_tokens=final_budget, json_constrained=False)
+                tokens_used = tool_gen.tokens_generated + final_gen.tokens_generated
+                think_tokens = count_think_tokens(tool_gen.text) + count_think_tokens(final_gen.text)
+                token_confs = list(tool_gen.token_confidences) + list(final_gen.token_confidences)
+                token_corrs = list(tool_gen.token_correctness) + list(final_gen.token_correctness)
         else:
             final_gen = backend.generate(prompt, max_new_tokens=max_new_tokens, json_constrained=False)
             tokens_used = final_gen.tokens_generated
@@ -1479,6 +1524,7 @@ def evaluate_4domains(
     max_new_tokens: int = 64,
     l3_corpus: list[tuple[str, str, str]] | None = None,
     clock_fn: Callable[[], float] | None = None,
+    tir_protocol: Literal["legacy_json", "native_think"] = "legacy_json",
 ) -> dict[str, Any]:
     """Ejecuta la matriz simétrica C1-C3 sobre los 4 dominios y devuelve el reporte estructurado."""
     eval_tasks = tasks if tasks is not None else build_default_tasks()
@@ -1518,6 +1564,7 @@ def evaluate_4domains(
                     l3_store,
                     max_new_tokens=max_new_tokens,
                     clock_fn=clock,
+                    tir_protocol=tir_protocol,
                 )
                 per_task_results.append(res)
                 if len(res["token_confidences"]) == len(res["token_correctness"]):

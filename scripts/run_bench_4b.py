@@ -315,6 +315,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="smoke",
         help="Suite de evaluación: 'smoke' (N=8) o 'extended' (N=64 bilingüe EN/ES)",
     )
+    parser.add_argument(
+        "--tir-protocol",
+        choices=["legacy_json", "native_think"],
+        default="legacy_json",
+        help="Protocolo C3: 'legacy_json' (PDA JSON desde token 0) o 'native_think' (Fase 5 <think>+<tool_call>+<tool_response>)",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=48, help="Presupuesto simétrico de tokens por tarea")
     parser.add_argument("--max-ctx", type=int, default=1024, help="Ventana de contexto máxima")
     parser.add_argument("--json-out", default="", help="Ruta de salida para el reporte JSON")
@@ -344,10 +350,12 @@ def main(argv: list[str] | None = None) -> None:
             tasks=tasks,
             l3_corpus=l3_corpus,
             max_new_tokens=args.max_new_tokens,
+            tir_protocol=args.tir_protocol,
         )
     finally:
         backend.close()
     report["suite"] = str(args.suite)
+    report["tir_protocol"] = str(args.tir_protocol)
     report["elapsed_sec"] = round(time.perf_counter() - t0, 3)
     report["model"] = str(args.model)
     report["tokenizer"] = str(args.tokenizer)
