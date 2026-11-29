@@ -23,15 +23,17 @@ from trace.reasoning.rewards import compute_grpo_advantages, score_reasoning_com
 
 def quantize_w158_ste(w: torch.Tensor) -> torch.Tensor:
     """Cuantización ternaria BitNet b1.58 con Straight-Through Estimator (idéntica a import_bitnet.py)."""
-    scale = w.detach().float().abs().mean().clamp_min(1e-5).to(w.dtype)
-    w_q = torch.clamp(torch.round(w / scale), -1.0, 1.0) * scale
+    w_f32 = w.detach().float()
+    scale = w_f32.abs().mean().clamp_min(1e-5)
+    w_q = (torch.clamp(torch.round(w_f32 / scale), -1.0, 1.0) * scale).to(w.dtype)
     return w + (w_q - w).detach()
 
 
 def quantize_a8_ste(x: torch.Tensor) -> torch.Tensor:
     """Cuantización simétrica INT8 por token con STE (idéntica a trace_quantize_rows_int8)."""
-    scale = (x.detach().float().abs().amax(dim=-1, keepdim=True).clamp_min(1e-5) / 127.0).to(x.dtype)
-    x_q = torch.clamp(torch.round(x / scale), -127.0, 127.0) * scale
+    x_f32 = x.detach().float()
+    scale = x_f32.abs().amax(dim=-1, keepdim=True).clamp_min(1e-5) / 127.0
+    x_q = (torch.clamp(torch.round(x_f32 / scale), -127.0, 127.0) * scale).to(x.dtype)
     return x + (x_q - x).detach()
 
 

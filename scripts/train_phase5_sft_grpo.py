@@ -579,7 +579,7 @@ def run_hf_2b_training(
 
     # GUARDRAIL 1 (Fail-Fast en 5 s): verificar que el modelo parcheado con LoRA+QAT-STE
     # responde coherentemente ANTES de gastar minutos de GPU/TPU.
-    pre_txt = _run_generation_check("PREFLIGHT STEP 0", "Calcula 12 * 13. Responde solo el numero.", max_toks=24)
+    pre_txt = _run_generation_check("PREFLIGHT STEP 0", "What is 12 multiplied by 13?", max_toks=24)
     if not is_xla and "156" not in pre_txt:
         raise RuntimeError(
             f"[ABORTADO EN 5s] El modelo base parcheado falló el preflight (esperaba '156', obtuvo {pre_txt!r}). "
