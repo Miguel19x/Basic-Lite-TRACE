@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+# Basic-Lite TRACE
+# Copyright © 2026 Miguel19x
+# Todos los derechos reservados.
+# SPDX-License-Identifier: LicenseRef-Basic-Lite-TRACE-Source-Available
+# Véanse LICENSE.txt y THIRD_PARTY_NOTICES.md.
+
+"""
+CLI interactiva local para el agente Basic-Lite TRACE 2B (`Paged BitCOS v1.1` en CPU).
+
+Características:
+  - Motor nativo C (`libtrace_lm.so` + `libtrace_tokenizer.so`, `OMP_NUM_THREADS=2`).
+  - Bucle agéntico multi-turno (`run_agent_loop`) con compactación y budget forcing.
+  - Sandbox estricto (solo lectura por defecto; `--allow-write`, `--allow-exec` y `--allow-web` opt-in).
+  - Enrutador de skills compactos (`SkillRouter`, activable/desactivable con `--skills`/`--no-skills`).
+  - Modo de un solo disparo (`--prompt "..."`) o REPL interactivo (`/exit`, `/tools`, `/skills`).
+
+Ejemplo de uso local:
+  OMP_NUM_THREADS=2 PYTHONPATH=. ./venv/bin/python scripts/trace_agent.py \
+      --prompt "Calcula (347 * 829) - 193 y explica paso a paso." --show-tools
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+from scripts.run_bench_4b import NativeTraceLMBackend
+from trace.eval.agent_loop import AgentLoopResult, run_agent_loop
+from trace.tir import L3Encyclopedia, Sandbox, SandboxPolicy, SkillRouter, TIRToolRegistry, WebToolClient
+from trace.tir.sandbox import DEFAULT_ALLOWED_COMMANDS
+
+_ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL | re.IGNORECASE)
+_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+_TOOL_CALL_RE = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL | re.IGNORECASE)
+
+
+def extract_answer_text(raw: str) -> str:
+    """Extrae el contenido de `<answer>...</answer>` o limpia etiquetas internas si falta cierre."""
+    matches = _ANSWER_RE.findall(raw)
+    if matches:
+        return matches[-1].strip()
+    cleaned = _THINK_RE.sub("", raw)
+    cleaned = _TOOL_CALL_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def format_agent_reply(
+    res: AgentLoopResult,
+    *,
+    show_think: bool = False,
+    show_tools: bool = False,
+) -> str:
+    """Formatea la respuesta del bucle agéntico para consola (limpia por defecto)."""
+    sections: list[str] = []
+    if show_tools and res.selected_skill:
+        sections.append(f"[skill] {res.selected_skill}")
+    if show_tools and res.tool_trace:
+        for entry in res.tool_trace:
+            sections.append(f"[tool turn={entry.turn}] {entry.tool}({entry.args}) -> {entry.compacted_response}")
+    if show_think:
+        thinks = [m.strip() for m in _THINK_RE.findall(res.transcript) if m.strip()]
+        if thinks:
+            sections.append("[think]\n" + "\n---\n".join(thinks))
+    answer = extract_answer_text(res.final_text)
+    sections.append(answer if answer else res.final_text.strip())
+    return "\n\n".join(s for s in sections if s)
+
+
+def format_conversation_prompt(
+    history: list[tuple[str, str]],
+    user_prompt: str,
+    *,
+    max_history_turns: int = 4,
+) -> str:
+    """Construye un prompt con los últimos turnos del REPL para dar contexto a preguntas de seguimiento."""
+    if not history:
+        return user_prompt
+    recent = history[-max(1, max_history_turns) :]
+    lines = ["Previous conversation context:"]
+    for prev_user, prev_assistant in recent:
+        lines.append(f"User: {prev_user}")
+        lines.append(f"Assistant: {prev_assistant}")
+    lines.append(f"\nCurrent user request:\n{user_prompt}")
+    return "\n".join(lines)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Agente interactivo local Basic-Lite TRACE 2B (CPU C)")
+    parser.add_argument(
+        "--model",
+        default="checkpoints/bitnet_2b_phase5_v3_fp16.bin",
+        help="Ruta al binario Paged BitCOS v1.1 (.bin)",
+    )
+    parser.add_argument(
+        "--tokenizer",
+        default="checkpoints/bitnet_2b_phase5_v3_tok.bin",
+        help="Ruta al tokenizador TRTK v2 (.bin)",
+    )
+    parser.add_argument("--workspace", default=".", help="Directorio raíz del sandbox local")
+    parser.add_argument("--allow-write", action="store_true", help="Permite write_file y edit_file en el sandbox")
+    parser.add_argument("--allow-exec", action="store_true", help="Permite run_cmd (comandos permitidos) en el sandbox")
+    parser.add_argument("--allow-web", action="store_true", help="Habilita web_search y web_fetch (opt-in, anti-SSRF)")
+    parser.add_argument("--l3-db", default=":memory:", help="Ruta a base SQLite FTS5 L3 (default: memoria)")
+    parser.add_argument(
+        "--skills",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Activa el enrutador compacto de skills (opt-in; default: --no-skills)",
+    )
+    parser.add_argument("--max-turns", type=int, default=4, help="Máximo de turnos por consulta")
+    parser.add_argument("--max-new-tokens", type=int, default=256, help="Presupuesto máximo de tokens por turno")
+    parser.add_argument("--max-ctx", type=int, default=1024, help="Ventana de contexto máxima del motor C")
+    parser.add_argument(
+        "--rep-penalty",
+        type=float,
+        default=1.0,
+        help="Penalización de repetición opcional en modo interactivo (default: 1.0 = greedy puro + anti-bucle)",
+    )
+    parser.add_argument("--show-think", action="store_true", help="Muestra bloques <think> en la salida")
+    parser.add_argument("--show-tools", action="store_true", help="Muestra skills y llamadas a herramientas")
+    parser.add_argument("--prompt", default="", help="Consulta única no interactiva (si se omite, abre REPL)")
+    return parser
+
+
+def build_agent_runtime(
+    args: argparse.Namespace,
+) -> tuple[TIRToolRegistry, L3Encyclopedia, SkillRouter | None]:
+    """Construye el registro TIR (sandbox, L3, web opt-in) y el SkillRouter según los flags CLI."""
+    policy = SandboxPolicy(
+        root_dir=Path(args.workspace).resolve(),
+        allow_write=bool(args.allow_write),
+        allowed_commands=DEFAULT_ALLOWED_COMMANDS if args.allow_exec else frozenset(),
+    )
+    sandbox = Sandbox(policy)
+    l3_store = L3Encyclopedia(str(args.l3_db))
+    web_client = WebToolClient() if args.allow_web else None
+    registry = TIRToolRegistry(
+        sandbox=sandbox,
+        l3_store=l3_store,
+        web_client=web_client,
+        allow_web=bool(args.allow_web),
+    )
+    skill_router = SkillRouter() if args.skills else None
+    return registry, l3_store, skill_router
+
+
+def run_single_prompt(
+    prompt: str,
+    backend: Any,
+    registry: TIRToolRegistry,
+    *,
+    skill_router: SkillRouter | None = None,
+    max_turns: int = 4,
+    max_new_tokens: int = 192,
+    show_think: bool = False,
+    show_tools: bool = False,
+) -> str:
+    """Ejecuta una consulta completa en `run_agent_loop` y devuelve el texto formateado."""
+    res = run_agent_loop(
+        prompt,
+        backend,
+        registry,
+        max_turns=max_turns,
+        max_new_tokens_per_turn=max(64, max_new_tokens),
+        reserve_answer_tokens=min(64, max(24, max_new_tokens // 3)),
+        json_constrained=False,
+        skill_router=skill_router,
+    )
+    return format_agent_reply(res, show_think=show_think, show_tools=show_tools)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_arg_parser().parse_args(argv)
+    os.environ.setdefault("OMP_NUM_THREADS", "2")
+
+    registry, l3_store, skill_router = build_agent_runtime(args)
+    backend = NativeTraceLMBackend(
+        args.model,
+        args.tokenizer,
+        max_ctx=args.max_ctx,
+        repetition_penalty=args.rep_penalty,
+        detect_loops=True,
+    )
+    try:
+        if args.prompt.strip():
+            out = run_single_prompt(
+                args.prompt.strip(),
+                backend,
+                registry,
+                skill_router=skill_router,
+                max_turns=args.max_turns,
+                max_new_tokens=args.max_new_tokens,
+                show_think=args.show_think,
+                show_tools=args.show_tools,
+            )
+            print(out)
+            return
+
+        history: list[tuple[str, str]] = []
+        print("Basic-Lite TRACE 2B Agent (CPU local). Comandos: /tools, /skills, /clear, /exit")
+        while True:
+            try:
+                user_prompt = input("\ntrace> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\nSaliendo.")
+                break
+            if not user_prompt:
+                continue
+            if user_prompt in {"/exit", "/quit"}:
+                break
+            if user_prompt == "/clear":
+                history.clear()
+                print("Historial limpiado.")
+                continue
+            if user_prompt == "/tools":
+                print("Herramientas activas:", ", ".join(registry.available_tools()))
+                continue
+            if user_prompt == "/skills":
+                names = [s.name for s in skill_router.skills] if skill_router else []
+                print("Skills activos:", ", ".join(names) if names else "(desactivados)")
+                continue
+
+            full_prompt = format_conversation_prompt(history, user_prompt)
+            out = run_single_prompt(
+                full_prompt,
+                backend,
+                registry,
+                skill_router=skill_router,
+                max_turns=args.max_turns,
+                max_new_tokens=args.max_new_tokens,
+                show_think=args.show_think,
+                show_tools=args.show_tools,
+            )
+            history.append((user_prompt, extract_answer_text(out) or out))
+            print(f"\n{out}")
+    finally:
+        backend.close()
+        l3_store.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -61,6 +61,8 @@ class NativeTraceLMBackend:
         tokenizer_path: str,
         max_ctx: int = 1024,
         allowed_tools: tuple[str, ...] | None = None,
+        repetition_penalty: float = 1.0,
+        detect_loops: bool = False,
     ):
         lm_so = REPO_ROOT / "libtrace_lm.so"
         tok_so = REPO_ROOT / "libtrace_tokenizer.so"
@@ -93,6 +95,8 @@ class NativeTraceLMBackend:
         self.allowed_tools: tuple[str, ...] = (
             tuple(allowed_tools) if allowed_tools is not None else DEFAULT_ALLOWED_TOOLS
         )
+        self.repetition_penalty: float = max(1.0, float(repetition_penalty))
+        self.detect_loops: bool = bool(detect_loops)
         self.logits = np.empty(self.vocab_size, dtype=np.float32)
 
     def _bind_symbols(self) -> None:
@@ -232,6 +236,27 @@ class NativeTraceLMBackend:
         return out.raw[:n].decode("utf-8", errors="replace")
 
     @staticmethod
+    def _apply_repetition_penalty(logits: np.ndarray, recent_ids: list[int], penalty: float) -> None:
+        if penalty <= 1.0 or not recent_ids:
+            return
+        for tid in set(recent_ids[-64:]):
+            if 0 <= tid < logits.shape[0] and np.isfinite(logits[tid]):
+                val = float(logits[tid])
+                logits[tid] = val / penalty if val > 0.0 else val * penalty
+
+    @staticmethod
+    def _has_token_loop(gen_ids: list[int], *, max_period: int = 8, repeats: int = 3) -> bool:
+        n = len(gen_ids)
+        for period in range(1, max_period + 1):
+            needed = period * repeats
+            if n < needed:
+                continue
+            unit = gen_ids[n - period :]
+            if all(gen_ids[n - (k + 1) * period : n - k * period] == unit for k in range(1, repeats)):
+                return True
+        return False
+
+    @staticmethod
     def _softmax_max_prob(logits: np.ndarray, chosen_id: int) -> float:
         finite = logits[np.isfinite(logits)]
         if finite.size == 0:
@@ -303,6 +328,9 @@ class NativeTraceLMBackend:
                         if allowed <= 0:
                             break
 
+            if self.repetition_penalty > 1.0 and gen_ids:
+                self._apply_repetition_penalty(self.logits, gen_ids, self.repetition_penalty)
+
             next_id = int(self.lm.trace_lm_sample_greedy(logits_ptr, self.vocab_size))
             if next_id < 0 or next_id in stop_ids:
                 break
@@ -310,6 +338,9 @@ class NativeTraceLMBackend:
             tok_confs.append(self._softmax_max_prob(self.logits, next_id))
             gen_ids.append(next_id)
             seq.append(next_id)
+
+            if (self.detect_loops or self.repetition_penalty > 1.0) and self._has_token_loop(gen_ids):
+                break
 
             if json_constrained:
                 if grammar_active:

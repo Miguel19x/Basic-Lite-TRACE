@@ -18,6 +18,21 @@ Arquitectónicamente, TRACE se rige por el principio de **residencia y ejecució
 
 ## 1. Resultados Empíricos y Benchmarks en Hardware Real
 
+### 1.0. Fase 5 — Razonamiento Agéntico 2B (`<think>` + TIR + `agent_loop` Multi-Turno, v3 Estable)
+
+La **Fase 5** ajusta `BitNet-b1.58-2B-4T-bf16` bajo **LoRA + QAT-STE (W1.58A8)** sobre trayectorias TIR bilingües verificadas (50/50 EN/ES, `<think>` en inglés: `math_tir`, `code_tir`, `agentic_debug`, `docs_needle`, `docs_synthesis`, `factual_l3`, `math_pedagogical`, `web_search_tir`, mezcla general/abstención y bloques compactos `<skill>` estratificados) con validación *hold-out* + *early stopping* (`val_loss = 0.0453`) y corte automático de GRPO por varianza cero. Exportado directamente a `Paged BitCOS v1.1` (`1.2 GB` embeddings FP16) y evaluado en CPU local de 2 núcleos (**Intel Core i3-1115G4**, `OMP_NUM_THREADS=2`, sin GPU) sobre la suite oculta bilingüe **`N = 64`** ([results/fase5_bench_2b_v3_extended_n64_agent_loop.json](results/fase5_bench_2b_v3_extended_n64_agent_loop.json)) y el *smoke gate* `N = 8` ([results/fase5_bench_2b_v3_smoke_agent_loop.json](results/fase5_bench_2b_v3_smoke_agent_loop.json)):
+
+| Suite Oculta Bilingüe `N = 64` de Fase 5 (`i3-1115G4`, `OMP_NUM_THREADS=2`) | v1 (`native_think`) | **v3 Estable (`agent_loop`)** | Delta |
+| :--- | :---: | :---: | :---: |
+| **`C1`** (Solo modelo, EN / ES) | 15.6% (`25.0%` / `6.2%`) | **23.4%** (`25.0%` / `21.9%`) | **+7.8 pp** |
+| **`C2`** (+ SQLite L3 Offline, EN / ES) | 34.4% (`43.8%` / `25.0%`) | **37.5%** (`37.5%` / `37.5%`) | **+3.1 pp** |
+| **`C3`** (+ L3 + Sandbox TIR, EN / ES) | 42.2% (`43.8%` / `40.6%`) | **70.3%** (`45/64`, `65.6%` / `75.0%`) | **+28.1 pp** |
+| └ Dominios `C3`: Código / Mates / Docs Largos / Factual | `6.2%` / `75.0%` / `25.0%` / `62.5%` | **`62.5%` / `87.5%` / `50.0%` / `81.2%`** | **+12.5 a +56.3 pp** |
+| **`C3` JSON Válido en `<tool_call>` / Abstención EM** | `62/64` (`96.9%`) / — | **`65/65` (`100.0%`) / `75.0%`** | **+3.1 pp** |
+| **`C3` Response Brier ↓ / Escapes Sandbox** | `0.3973` / `0` | **`0.2315` / `0`** | **-0.1658** |
+
+*(En el smoke gate `N = 8`, **v3** alcanza **`C3 = 87.5%` (`7/8`)** con `100%` en Código, Mates y Docs Largos, `Brier = 0.0902` y `0` escapes de sandbox en `246.6 s`.)*
+
 ### 1.1. Fase 4 — Motor C a Escala 2B (AVX-512 VNNI) y Banco 4 Dominios TIR/L3 (v1.5.0-trace)
 
 La **Fase 4A** escala el motor C nativo a pesos ternarios 2B reales (`microsoft/bitnet-b1.58-2B-4T`, licencia MIT, importado vía [tools/import_bitnet.py](tools/import_bitnet.py) a `Paged BitCOS v1.1` + `TRTK v2` 128K LLaMA-3 BPE) con **GQA (4:1)**, RoPE split-half, FFN gated `ReLU²`, embeddings compactos `FP16`/`INT8` y **AVX-512 VNNI** (`vpdpbusd`, `K_TILE_SIZE=8192` en una pasada, `lm_head` FP16 de 8 filas). La **Fase 4B** incorpora un **Sandbox TIR estricto**, **enciclopedia offline SQLite FTS5 L3**, **Constrained Decoding JSON en C** (`csrc/lm/trace_grammar.c`) y el **banco simétrico `C1–C3` de 4 dominios** (informe completo: [docs/FASE4_BENCHMARK.md](docs/FASE4_BENCHMARK.md), JSON crudo: [results/fase4b_bench_2b_c1_c3.json](results/fase4b_bench_2b_c1_c3.json)).
@@ -97,11 +112,16 @@ OMP_NUM_THREADS=2 make clean && make all
 # 3. Ejecutar suite de verificación
 OMP_NUM_THREADS=2 make test
 
-# 4. Inferencia standalone en C (requiere binario Paged BitCOS v1.1 + tokenizador BPE)
+# 4. Agente interactivo local 2B en CPU (requiere binario Paged BitCOS v1.1 de Fase 5 + TRTK v2)
+OMP_NUM_THREADS=2 PYTHONPATH=. python3 scripts/trace_agent.py \
+    --model checkpoints/bitnet_2b_phase5_v3_fp16.bin \
+    --tokenizer checkpoints/bitnet_2b_phase5_v3_tok.bin --show-tools
+
+# 5. Inferencia standalone en C (requiere binario Paged BitCOS v1.1 + tokenizador BPE)
 ./trace_lm --prompt "Once upon a time, a curious engineer" --temp 0.0 --max_tokens 30
 ./trace_lm --prompt "El algoritmo de inferencia profunda" --temp 0.7 --top_p 0.9 --rep_pen 1.15 --max_tokens 35
 
-# 5. Entrenamiento piloto local en CPU del Campo Causal en 2 Etapas (2 hilos físicos)
+# 6. Entrenamiento piloto local en CPU del Campo Causal en 2 Etapas (2 hilos físicos)
 python train.py --steps 1000 --batch_size 32 --warmup_ratio 0.40 --device cpu
 ```
 

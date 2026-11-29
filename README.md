@@ -18,6 +18,21 @@ Architecturally, TRACE is governed by **selective residency and execution** (`Pa
 
 ## 1. Empirical Results & Hardware Benchmarks
 
+### 1.0. Phase 5 — 2B Agentic Reasoning (`<think>` + TIR + Multi-Turn `agent_loop`, v3 Stable)
+
+**Phase 5** fine-tunes `BitNet-b1.58-2B-4T-bf16` under **LoRA + QAT-STE (W1.58A8)** on bilingual (50/50 EN/ES, English-pivoted `<think>`) verified TIR trajectories (`math_tir`, `code_tir`, `agentic_debug`, `docs_needle`, `docs_synthesis`, `factual_l3`, `math_pedagogical`, `web_search_tir`, plus general/abstention data and stratified compact `<skill>` blocks) with hold-out validation early stopping (`val_loss = 0.0453`) and zero-variance GRPO streak guardrails. Exported directly to `Paged BitCOS v1.1` (`1.2 GB` FP16 embeddings) and evaluated on local 2-core CPU (**Intel Core i3-1115G4**, `OMP_NUM_THREADS=2`, no GPU) over the hidden bilingual **`N = 64`** benchmark ([results/fase5_bench_2b_v3_extended_n64_agent_loop.json](results/fase5_bench_2b_v3_extended_n64_agent_loop.json)) and `N = 8` smoke gate ([results/fase5_bench_2b_v3_smoke_agent_loop.json](results/fase5_bench_2b_v3_smoke_agent_loop.json)):
+
+| Phase 5 `N = 64` Bilingual Hidden Benchmark (`i3-1115G4`, `OMP_NUM_THREADS=2`) | v1 (`native_think`) | **v3 Stable (`agent_loop`)** | Delta |
+| :--- | :---: | :---: | :---: |
+| **`C1`** (Model only, EN / ES) | 15.6% (`25.0%` / `6.2%`) | **23.4%** (`25.0%` / `21.9%`) | **+7.8 pp** |
+| **`C2`** (+ Offline SQLite L3, EN / ES) | 34.4% (`43.8%` / `25.0%`) | **37.5%** (`37.5%` / `37.5%`) | **+3.1 pp** |
+| **`C3`** (+ L3 + TIR Sandbox, EN / ES) | 42.2% (`43.8%` / `40.6%`) | **70.3%** (`45/64`, `65.6%` / `75.0%`) | **+28.1 pp** |
+| └ `C3` Domains: Code / Math / Long Docs / Factual | `6.2%` / `75.0%` / `25.0%` / `62.5%` | **`62.5%` / `87.5%` / `50.0%` / `81.2%`** | **+12.5 to +56.3 pp** |
+| **`C3` Valid JSON Tool Calls / Abstention EM** | `62/64` (`96.9%`) / — | **`65/65` (`100.0%`) / `75.0%`** | **+3.1 pp** |
+| **`C3` Response Brier ↓ / Sandbox Escapes** | `0.3973` / `0` | **`0.2315` / `0`** | **-0.1658** |
+
+*(On the `N = 8` smoke suite, **v3** reaches **`C3 = 87.5%` (`7/8`)** with `100%` on Code, Math, and Long Docs, `Brier = 0.0902`, and `0` sandbox escapes in `246.6 s`.)*
+
 ### 1.1. Phase 4 — 2B-Scale C Engine (AVX-512 VNNI) & 4-Domain TIR/L3 Benchmark (v1.5.0-trace)
 
 **Phase 4A** scales the native C engine to real 2B ternary weights (`microsoft/bitnet-b1.58-2B-4T`, MIT license, imported via [tools/import_bitnet.py](tools/import_bitnet.py) into `Paged BitCOS v1.1` + `TRTK v2` 128K LLaMA-3 BPE) with **GQA (4:1)**, split-half RoPE, gated `ReLU²` FFN, compact `FP16`/`INT8` embeddings, and **AVX-512 VNNI** (`vpdpbusd`, single-pass `K_TILE_SIZE=8192`, 8-row FP16 `lm_head`). **Phase 4B** adds a strict permission **TIR Sandbox**, offline **SQLite FTS5 L3 encyclopedia**, deterministic **C JSON constrained decoding** (`csrc/lm/trace_grammar.c`), and a symmetric **`C1–C3` 4-domain evaluation suite** (full report: [docs/FASE4_BENCHMARK.md](docs/FASE4_BENCHMARK.md), raw JSON: [results/fase4b_bench_2b_c1_c3.json](results/fase4b_bench_2b_c1_c3.json)).
@@ -97,11 +112,16 @@ OMP_NUM_THREADS=2 make clean && make all
 # 3. Run verification tests
 OMP_NUM_THREADS=2 make test
 
-# 4. Run standalone C LM inference (requires exported Paged BitCOS v1.1 .bin + BPE tokenizer)
+# 4. Run interactive 2B local agent CLI (requires exported Phase 5 Paged BitCOS v1.1 .bin + TRTK v2)
+OMP_NUM_THREADS=2 PYTHONPATH=. python3 scripts/trace_agent.py \
+    --model checkpoints/bitnet_2b_phase5_v3_fp16.bin \
+    --tokenizer checkpoints/bitnet_2b_phase5_v3_tok.bin --show-tools
+
+# 5. Run standalone C LM inference (requires exported Paged BitCOS v1.1 .bin + BPE tokenizer)
 ./trace_lm --prompt "Once upon a time, a curious engineer" --temp 0.0 --max_tokens 30
 ./trace_lm --prompt "El algoritmo de inferencia profunda" --temp 0.7 --top_p 0.9 --rep_pen 1.15 --max_tokens 35
 
-# 5. Local CPU pilot training for Two-Stage Causal Field (2 physical threads)
+# 6. Local CPU pilot training for Two-Stage Causal Field (2 physical threads)
 python train.py --steps 1000 --batch_size 32 --warmup_ratio 0.40 --device cpu
 ```
 
