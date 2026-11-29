@@ -25,6 +25,7 @@ from typing import Any
 from trace.eval.bench_4domains import build_default_tasks, build_extended_suite
 from trace.tir.l3_store import L3Encyclopedia
 from trace.tir.sandbox import Sandbox, SandboxPolicy
+from trace.tir.skills import SkillRouter
 from trace.tir.tools import TIRToolRegistry
 from trace.tir.web import WebToolClient
 
@@ -1034,6 +1035,32 @@ def build_verified_tir_dataset(
     tir_count = len(examples)
     num_general = max(4, int(round(tir_count * general_ratio / (1.0 - general_ratio))))
     examples.extend(_build_general_examples(rng, num_general))
+
+    # 6. Inyección estratificada (~25% por categoría+idioma) de `<skill>` en ejemplos de 1 turno
+    # (`agentic_debug` queda sin `<skill>` para no acercar trazas de 4 turnos al límite `max_seq_len=1024`)
+    skill_router = SkillRouter()
+    skill_eligible = {"docs_needle", "docs_synthesis", "code_tir", "math_pedagogical", "web_search_tir"}
+    seen_per_bucket: dict[tuple[str, str], int] = {}
+    for idx, ex in enumerate(examples):
+        if ex.category in skill_eligible:
+            bucket = (ex.category, ex.language)
+            count_in_bucket = seen_per_bucket.get(bucket, 0)
+            seen_per_bucket[bucket] = count_in_bucket + 1
+            if count_in_bucket % 4 == 0:
+                aug_prompt, chosen = skill_router.inject(ex.prompt)
+                if chosen is not None:
+                    examples[idx] = ReasoningTraceExample(
+                        example_id=ex.example_id,
+                        category=ex.category,
+                        prompt=aug_prompt,
+                        thought_before_tool=ex.thought_before_tool,
+                        tool_call=ex.tool_call,
+                        tool_response=ex.tool_response,
+                        thought_after_tool=ex.thought_after_tool,
+                        answer=ex.answer,
+                        formatted_target=ex.formatted_target,
+                        language=ex.language,
+                    )
 
     rng.shuffle(examples)
     assert verify_no_bench4b_leakage(examples), "Fuga detectada con tareas ocultas del banco 4B"

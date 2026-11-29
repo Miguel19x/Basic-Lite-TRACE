@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from trace.eval.bench_4domains import ModelBackend
+from trace.tir.skills import SkillRouter
 
 _COMPACT_PRIORITY_FIELDS = ("stdout", "stderr", "content")
 _TOOL_CALL_CLOSE_RE = re.compile(r"</tool_call>", re.IGNORECASE)
@@ -58,6 +59,8 @@ class AgentLoopResult:
     response_confidence: float | None = None
     token_confidences: list[float] = field(default_factory=list)
     token_correctness: list[int] = field(default_factory=list)
+    selected_skill: str | None = None
+    effective_prompt: str = ""
 
 
 def _truncate_middle(text: str, limit: int) -> str:
@@ -205,6 +208,7 @@ def run_agent_loop(
     reserve_answer_tokens: int = 64,
     max_tool_output_chars: int = 800,
     json_constrained: bool = False,
+    skill_router: SkillRouter | None = None,
 ) -> AgentLoopResult:
     """
     Ejecuta un bucle agéntico multi-turno con budget forcing y compactación de salidas.
@@ -228,7 +232,12 @@ def run_agent_loop(
         else max(1, max_new_tokens_per_turn)
     )
 
-    transcript = prompt
+    selected_skill: str | None = None
+    if skill_router is not None:
+        effective_prompt, selected_skill = skill_router.inject(prompt)
+    else:
+        effective_prompt = prompt
+    transcript = effective_prompt
     tool_trace: list[ToolTraceEntry] = []
     budget_forced_count = 0
     tokens_used = 0
@@ -305,4 +314,6 @@ def run_agent_loop(
         response_confidence=last_response_confidence,
         token_confidences=token_confs,
         token_correctness=token_corrs,
+        selected_skill=selected_skill,
+        effective_prompt=effective_prompt,
     )

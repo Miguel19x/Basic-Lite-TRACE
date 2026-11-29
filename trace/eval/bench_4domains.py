@@ -1469,9 +1469,10 @@ def _run_single_task(
                     response_confidence=loop_res.response_confidence,
                     tokens_generated=loop_res.tokens_used,
                 )
+                prefix_prompt = loop_res.effective_prompt or prompt
                 gen_transcript = (
-                    loop_res.transcript[len(prompt) :]
-                    if loop_res.transcript.startswith(prompt)
+                    loop_res.transcript[len(prefix_prompt) :]
+                    if loop_res.transcript.startswith(prefix_prompt)
                     else loop_res.transcript
                 )
                 tokens_used = loop_res.tokens_used
