@@ -277,3 +277,38 @@ def test_kaggle_notebooks_gate_intermediate_cleanup_on_export_success():
         assert "&& rm -rf" in src
 
 
+def test_default_system_prompt_declares_valid_tir_tools():
+    from trace.reasoning.dataset import DEFAULT_SYSTEM_PROMPT
+
+    for tool_name in ("calc", "run_cmd", "read_file", "l3_search", "none"):
+        assert tool_name in DEFAULT_SYSTEM_PROMPT
+
+
+def test_verified_tir_dataset_diversifies_code_filenames():
+    examples = build_verified_tir_dataset(num_math=8, num_code=16, num_factual=4, general_ratio=0.15, seed=42)
+    code_ex = [ex for ex in examples if ex.category == "code_tir"]
+    stems = set()
+    for ex in code_ex:
+        args = ex.tool_call.get("args", {})
+        fname = args["argv"][1] if "argv" in args else args["path"]
+        stems.add(fname.split("_")[0])
+    assert len(stems) >= 4
+
+
+def test_verified_tir_dataset_diversifies_abstention_prompts():
+    examples = build_verified_tir_dataset(num_math=40, num_code=20, num_factual=12, general_ratio=0.15, seed=42)
+    abs_prompts = {ex.prompt for ex in examples if ex.answer in ("INSUFFICIENT_EVIDENCE", "EVIDENCIA_INSUFICIENTE")}
+    assert len(abs_prompts) >= 4
+    assert verify_no_bench4b_leakage(examples) is True
+
+
+def test_verified_tir_dataset_includes_bilingual_long_docs_synthesis_traces():
+    examples = build_verified_tir_dataset(num_math=20, num_code=12, num_factual=12, general_ratio=0.15, seed=42)
+    synth_en = [ex for ex in examples if ex.category == "docs_synthesis" and ex.language == "en"]
+    synth_es = [ex for ex in examples if ex.category == "docs_synthesis" and ex.language == "es"]
+    assert len(synth_en) >= 2
+    assert len(synth_es) >= 2
+    assert verify_no_bench4b_leakage(examples) is True
+
+
+

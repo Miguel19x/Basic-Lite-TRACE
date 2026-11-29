@@ -1409,8 +1409,8 @@ def _run_single_task(
             if tir_protocol == "native_think":
                 # Protocolo nativo Fase 5: el modelo piensa (<think>) y emite <tool_call>{...}</tool_call>;
                 # si invoca una herramienta real, se ejecuta en sandbox/calc/L3 y se inyecta <tool_response>.
-                tool_budget = max(32, int(max_new_tokens * 0.65))
-                final_budget = max(32, max_new_tokens - tool_budget)
+                tool_budget = max(32, int(max_new_tokens * 0.55))
+                final_budget = max(48, max_new_tokens - tool_budget)
                 tool_gen = backend.generate(prompt, max_new_tokens=tool_budget, json_constrained=False)
                 total_json_calls += 1
                 parsed_call = _extract_json_object(tool_gen.text)

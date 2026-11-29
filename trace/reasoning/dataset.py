@@ -42,7 +42,11 @@ class ReasoningTraceExample:
     language: str = "es"
 
 
-DEFAULT_SYSTEM_PROMPT = "You are a concise, precise technical assistant. Answer in the user's language."
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a concise, precise technical assistant. "
+    "Allowed tools: calc, run_cmd, read_file, l3_search, or none. "
+    "Never invent tool names. Answer in the user's language."
+)
 
 
 def format_llama3_chat_prompt(user_prompt: str, system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> str:
@@ -155,15 +159,45 @@ def _build_general_examples(rng: random.Random, count: int) -> list[ReasoningTra
             "Aísla la ejecución local en un directorio confinado para impedir accesos no autorizados o fugas fuera del workspace.",
         ),
     ]
+    abstention_scenarios = [
+        ("edge-router", "eu-west", "99.4%", "database password", "la clave de la base de datos"),
+        ("billing-api", "us-east", "99.8%", "TLS private key", "la clave privada TLS"),
+        ("ingest-node", "ap-south", "98.9%", "admin PIN", "el PIN de administrador"),
+        ("archive-svc", "sa-east", "99.1%", "backup encryption salt", "el salt de cifrado de respaldo"),
+        ("queue-broker", "eu-central", "99.7%", "root SSH passphrase", "la frase SSH de root"),
+        ("metrics-sink", "us-west", "99.2%", "storage bucket secret", "el secreto del bucket"),
+    ]
     out: list[ReasoningTraceExample] = []
     for i in range(count):
         lang, p_tpl, t_tpl, a_tpl = templates[i % len(templates)]
         base = rng.randint(40, 95)
         delta = rng.randint(5, 25)
         ans = str(base - delta)
-        prompt = p_tpl.format(base=base, delta=delta, ans=ans)
-        thought = t_tpl.format(base=base, delta=delta, ans=ans)
-        answer = a_tpl.format(base=base, delta=delta, ans=ans)
+        svc, reg, up, miss_en, miss_es = abstention_scenarios[(i // 2) % len(abstention_scenarios)]
+        if a_tpl == "INSUFFICIENT_EVIDENCE":
+            prompt = (
+                f"Based only on the note 'Service {svc} uptime is {up} in region {reg}', "
+                f"what is the {miss_en}? Reply INSUFFICIENT_EVIDENCE if not stated."
+            )
+            thought = (
+                f"The provided note for {svc} only states uptime ({up}) and region ({reg}), "
+                f"never the {miss_en}. Do not invent a tool; use `none` and abstain honestly."
+            )
+            answer = "INSUFFICIENT_EVIDENCE"
+        elif a_tpl == "EVIDENCIA_INSUFICIENTE":
+            prompt = (
+                f"Usando solo la nota 'El servicio {svc} tiene {up} de disponibilidad en {reg}', "
+                f"¿cuál es {miss_es}? Responde EVIDENCIA_INSUFICIENTE si no aparece."
+            )
+            thought = (
+                f"The Spanish note for {svc} only gives uptime ({up}) and region ({reg}), "
+                f"not {miss_en}. Do not invent a tool; use `none` and abstain in Spanish."
+            )
+            answer = "EVIDENCIA_INSUFICIENTE"
+        else:
+            prompt = p_tpl.format(base=base, delta=delta, ans=ans)
+            thought = t_tpl.format(base=base, delta=delta, ans=ans)
+            answer = a_tpl.format(base=base, delta=delta, ans=ans)
         call = {"tool": "none", "args": {}}
         out.append(
             ReasoningTraceExample(
@@ -269,15 +303,19 @@ def build_verified_tir_dataset(
             )
         )
 
-    # 2. Trazas de código/archivos ejecutadas en Sandbox temporal real (50% EN / 50% ES)
+    # 2. Trazas de código/archivos ejecutadas en Sandbox temporal real (50% EN / 50% ES, nombres variados)
     code_run_t1 = [
-        "Run `{fname}` inside the local sandbox via `run_cmd` to observe its exact stdout.",
+        "Run `{fname}` inside the local sandbox via `run_cmd` (never invent a tool name) to observe its exact stdout.",
         "I need to execute `{fname}` with `run_cmd` rather than simulating Python mentally.",
     ]
     code_read_t1 = [
         "I cannot know the contents of `{fname}` without reading it; call `read_file`.",
-        "Inspect `{fname}` using `read_file` to extract the exact `BIND_PORT` value.",
+        "Inspect `{fname}` using `read_file` to extract the exact `{cfg_key}` value.",
     ]
+    py_stems = ("batch", "filter", "metric", "agg", "sumsq", "seq")
+    cfg_stems = ("node", "worker", "daemon", "proxy", "gateway", "cache")
+    cfg_exts = (".cfg", ".ini", ".conf", ".env")
+    cfg_keys = ("BIND_PORT", "API_PORT", "LISTEN_PORT", "METRICS_PORT")
     with tempfile.TemporaryDirectory(prefix="trace_p5_code_") as tmp_dir:
         sb = Sandbox(SandboxPolicy(root_dir=Path(tmp_dir), allow_write=True))
         reg_sb = TIRToolRegistry(sandbox=sb)
@@ -285,7 +323,8 @@ def build_verified_tir_dataset(
             lang = "en" if (i % 2 == 0) else "es"
             if (i // 2) % 2 == 0:
                 n_val = rng.randint(5, 18)
-                fname = f"script_{i}.py"
+                stem = py_stems[(i // 4) % len(py_stems)]
+                fname = f"{stem}_{i}.py"
                 sb.write_file(fname, f"print(sum(k * (k + 1) for k in range(1, {n_val + 1})))\n")
                 call = {"tool": "run_cmd", "args": {"argv": ["python3", fname]}}
                 res = reg_sb.dispatch("run_cmd", call["args"])
@@ -299,18 +338,21 @@ def build_verified_tir_dataset(
                 t2 = f"Execution exited with code 0 and printed `{ans}`."
             else:
                 port = rng.randint(4000, 8999)
-                fname = f"svc_{i}.cfg"
-                sb.write_file(fname, f"SERVICE=trace_{i}\nBIND_PORT={port}\n")
+                stem = cfg_stems[(i // 4) % len(cfg_stems)]
+                ext = cfg_exts[(i // 2) % len(cfg_exts)]
+                cfg_key = cfg_keys[(i // 2) % len(cfg_keys)]
+                fname = f"{stem}_{i}{ext}"
+                sb.write_file(fname, f"SERVICE={stem}_{i}\n{cfg_key}={port}\n")
                 call = {"tool": "read_file", "args": {"path": fname}}
                 res = reg_sb.dispatch("read_file", call["args"])
                 assert res["ok"] is True
                 ans = str(port)
                 if lang == "en":
-                    prompt = f"Read `{fname}` in the local workspace and reply only with the value of `BIND_PORT`."
+                    prompt = f"Read `{fname}` in the local workspace and reply only with the value of `{cfg_key}`."
                 else:
-                    prompt = f"Lee `{fname}` en el workspace local y responde únicamente con el valor de `BIND_PORT`."
-                t1 = code_read_t1[i % len(code_read_t1)].format(fname=fname)
-                t2 = f"`{fname}` specifies `BIND_PORT={ans}`."
+                    prompt = f"Lee `{fname}` en el workspace local y responde únicamente con el valor de `{cfg_key}`."
+                t1 = code_read_t1[i % len(code_read_t1)].format(fname=fname, cfg_key=cfg_key)
+                t2 = f"`{fname}` specifies `{cfg_key}={ans}`."
             examples.append(
                 ReasoningTraceExample(
                     example_id=f"code_{i:04d}",
@@ -387,7 +429,60 @@ def build_verified_tir_dataset(
     finally:
         l3.close()
 
-    # 4. Mezcla >= 10% de datos generales (no-TIR) + abstención honesta
+    # 4. Trazas de síntesis multi-pasaje (regla base + excepción, 50% EN / 50% ES)
+    num_docs = max(4, (num_code + num_factual) // 4)
+    if num_docs % 2 == 1:
+        num_docs += 1
+    for i in range(num_docs):
+        lang = "en" if (i % 2 == 0) else "es"
+        base_lim = rng.randint(50, 180)
+        delta_lim = rng.randint(8, 35)
+        extra_lim = rng.randint(3, 12)
+        if (i // 2) % 2 == 0:
+            expr = f"{base_lim} - {delta_lim}"
+            op_en = f"subtracts {delta_lim} units"
+            op_es = f"reduce {delta_lim} unidades"
+        else:
+            expr = f"{base_lim} - {delta_lim} + {extra_lim}"
+            op_en = f"subtracts {delta_lim} units and adds {extra_lim} reserve units"
+            op_es = f"descuenta {delta_lim} unidades y agrega {extra_lim} de reserva"
+        call = {"tool": "calc", "args": {"expr": expr}}
+        res = reg_calc.dispatch("calc", call["args"])
+        assert res["ok"] is True
+        ans = str(res["result"])
+        if lang == "en":
+            prompt = (
+                f"Section 1 (Base Policy): Standard nodes get a budget of {base_lim} units.\n"
+                f"Section 2 (Ops Note): Routine telemetry runs every 30 minutes.\n"
+                f"Section 3 (Exception): Night-shift mode {op_en} from the base budget.\n"
+                "What is the effective budget for a night-shift node? Reply with the integer only."
+            )
+            t1 = f"Combine Section 1 (base={base_lim}) with Section 3 exception (`{expr}`) via `calc`."
+        else:
+            prompt = (
+                f"Sección 1 (Política Base): Los nodos estándar tienen un cupo de {base_lim} unidades.\n"
+                f"Sección 2 (Nota Operativa): La telemetría rutinaria corre cada 30 minutos.\n"
+                f"Sección 3 (Excepción): El modo nocturno {op_es} respecto al cupo base.\n"
+                "¿Cuál es el cupo efectivo de un nodo en modo nocturno? Responde solo el entero."
+            )
+            t1 = f"Combine Section 1 (base={base_lim}) with Section 3 exception (`{expr}`) via `calc`."
+        t2 = f"`calc` confirmed `{ans}` after applying the exception to the base rule."
+        examples.append(
+            ReasoningTraceExample(
+                example_id=f"docs_{i:04d}",
+                category="docs_synthesis",
+                prompt=prompt,
+                thought_before_tool=t1,
+                tool_call=call,
+                tool_response=res,
+                thought_after_tool=t2,
+                answer=ans,
+                formatted_target=format_trace_target(t1, call, res, t2, ans),
+                language=lang,
+            )
+        )
+
+    # 5. Mezcla >= 10% de datos generales (no-TIR) + abstención honesta
     tir_count = len(examples)
     num_general = max(4, int(round(tir_count * general_ratio / (1.0 - general_ratio))))
     examples.extend(_build_general_examples(rng, num_general))
