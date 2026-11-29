@@ -372,5 +372,23 @@ def test_verified_tir_dataset_includes_grounded_web_search_traces():
     assert verify_no_bench4b_leakage(examples) is True
 
 
+def test_verified_tir_dataset_scales_web_and_l3_abstention_with_factual_count():
+    examples = build_verified_tir_dataset(num_math=24, num_code=12, num_factual=60, general_ratio=0.15, seed=42)
+    web_ex = [ex for ex in examples if ex.category == "web_search_tir"]
+    l3_abs = [ex for ex in examples if ex.example_id.startswith("fact_abs_")]
+    assert len(web_ex) >= 10
+    assert len(l3_abs) >= 10
+    assert verify_no_bench4b_leakage(examples) is True
+
+
+def test_select_grpo_verifiable_examples_filters_only_calc_categories():
+    from scripts.train_phase5_sft_grpo import select_grpo_verifiable_examples
+
+    examples = build_verified_tir_dataset(num_math=12, num_code=8, num_factual=12, general_ratio=0.15, seed=42)
+    selected = select_grpo_verifiable_examples(examples)
+    assert len(selected) > 0
+    assert {ex.category for ex in selected}.issubset({"math_tir", "docs_synthesis"})
+
+
 
 

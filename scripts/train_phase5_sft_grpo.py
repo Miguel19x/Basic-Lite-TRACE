@@ -318,6 +318,11 @@ def build_tool_response_loss_mask(
     return ids, min(len(prompt_ids), max(0, len(ids) - 1)), mask
 
 
+def select_grpo_verifiable_examples(examples: list[ReasoningTraceExample]) -> list[ReasoningTraceExample]:
+    """Filtra estrictamente ejemplos verificables en 1 turno con `calc` para GRPO (evita reward hacking de formato)."""
+    return [ex for ex in examples if ex.category in {"math_tir", "docs_synthesis"}]
+
+
 def should_skip_zero_variance_grpo_step(advantages: list[float], eps: float = 1e-6) -> bool:
     """Devuelve True si el grupo GRPO tiene ventajas nulas (varianza de recompensa nula)."""
     if not advantages:
@@ -708,7 +713,7 @@ def run_hf_2b_training(
     grpo_metrics: list[dict[str, float]] = []
     grpo_skipped_zero_var_steps = 0
     reg_calc = TIRToolRegistry()
-    tir_examples = [ex for ex in examples if ex.category != "general_no_tool"]
+    tir_examples = select_grpo_verifiable_examples(examples)
     grpo_static_len = max(2, max_seq_len + grpo_max_new_tokens)
     if not stopped_early_wall_budget and grpo_steps > 0 and use_lora and tir_examples:
         grpo_lr = lr * 0.25

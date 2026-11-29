@@ -542,7 +542,7 @@ def _build_pedagogical_math_examples(
     return out
 
 
-def _build_web_search_examples() -> list[ReasoningTraceExample]:
+def _build_web_search_examples(count: int = 4) -> list[ReasoningTraceExample]:
     """Trazas deterministas de `web_search` con cliente offline (0 llamadas de red): citas con URL y abstención."""
     offline_index: dict[str, list[dict[str, str]]] = {
         "SQLite FTS5 documentation": [
@@ -598,7 +598,9 @@ def _build_web_search_examples() -> list[ReasoningTraceExample]:
         ),
     ]
     out: list[ReasoningTraceExample] = []
-    for i, (lang, query, prompt, answer, has_hits) in enumerate(specs):
+    total = max(4, count)
+    for i in range(total):
+        lang, query, prompt, answer, has_hits = specs[i % len(specs)]
         call = {"tool": "web_search", "args": {"query": query, "top_k": 1}}
         res = reg_web.dispatch("web_search", call["args"])
         assert res["ok"] is True
@@ -866,7 +868,11 @@ def build_verified_tir_dataset(
                 "EVIDENCIA_INSUFICIENTE",
             ),
         ]
-        for j, (lang, q, q_prompt, ans) in enumerate(l3_abstention_specs):
+        num_l3_abs = max(4, num_factual // 6)
+        if num_l3_abs % 2 == 1:
+            num_l3_abs += 1
+        for j in range(num_l3_abs):
+            lang, q, q_prompt, ans = l3_abstention_specs[j % len(l3_abstention_specs)]
             call = {"tool": "l3_search", "args": {"query": q, "top_k": 1}}
             res = reg_l3.dispatch("l3_search", call["args"])
             assert res["ok"] is True and res["hits"] == []
@@ -960,7 +966,10 @@ def build_verified_tir_dataset(
     examples.extend(_build_pedagogical_math_examples(rng, reg_calc, num_pedagogical))
 
     # 4d. Trazas deterministas de web_search offline (citas con URL y abstención)
-    examples.extend(_build_web_search_examples())
+    num_web = max(4, num_factual // 6)
+    if num_web % 2 == 1:
+        num_web += 1
+    examples.extend(_build_web_search_examples(num_web))
 
     # 5. Mezcla >= 10% de datos generales (no-TIR) + abstención honesta
     tir_count = len(examples)
