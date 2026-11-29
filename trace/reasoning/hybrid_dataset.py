@@ -20,12 +20,112 @@ from __future__ import annotations
 
 import hashlib
 import random
+import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from trace.eval.bench_4domains import build_default_tasks, build_extended_suite
 from trace.reasoning.dataset import ReasoningTraceExample, format_multiturn_trace_target
+from trace.reasoning.rewards import compute_degenerate_loop_penalty
 from trace.tir.skills import SkillRouter
+
+_SLOP_PHRASES = (
+    "as an ai language model",
+    "as a large language model",
+    "i am an ai language model",
+    "como modelo de lenguaje de ia",
+    "como un modelo de lenguaje",
+)
+_GSM8K_CALC_TAG_RE = re.compile(r"<<[^>]*>>")
+_DEGEN_CHAR_RUN_RE = re.compile(r"([^\s=\-_~*#`/+.|:01])\1{19,}")
+_FENCE_LINE_RE = re.compile(r"(?m)^\s*```")
+_MINHASH_MASK = (1 << 64) - 1
+_MINHASH_SEEDS: tuple[tuple[int, int], ...] = (
+    (0x9E3779B185EBCA87, 0xC2B2AE3D27D4EB4F),
+    (0x165667B19E3779F9, 0x85EBCA77C2B2AE63),
+    (0x27D4EB2F165667C5, 0x9E3779B97F4A7C15),
+    (0xBF58476D1CE4E5B9, 0x94D049BB133111EB),
+    (0xD6E8FEB86659FD93, 0xA0761D6478BD642F),
+    (0xE7037ED1A0B428DB, 0x8EBC6AF09C88C6E3),
+    (0x589965CC75374CC3, 0x1D8E4E27C47D124F),
+    (0x9FB21C651E98DF25, 0x2545F4914F6CDD1D),
+)
+
+
+def is_clean_assistant_response(
+    text: str,
+    *,
+    max_5gram_repeats: int = 6,
+    check_slop: bool = True,
+    check_think_penalty: bool = True,
+) -> bool:
+    """Filtro determinista anti-slop, anti-truncamiento (bloques ``` sin cerrar) y anti-bucle."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if len(_FENCE_LINE_RE.findall(cleaned)) % 2 != 0:
+        return False
+    if check_slop:
+        low = cleaned.lower()
+        if any(phrase in low for phrase in _SLOP_PHRASES):
+            return False
+    if _DEGEN_CHAR_RUN_RE.search(cleaned) is not None:
+        return False
+    if check_think_penalty and compute_degenerate_loop_penalty(cleaned) > 0.0:
+        return False
+    words = cleaned.lower().split()
+    if len(words) >= 30:
+        counts: dict[tuple[str, ...], int] = {}
+        for i in range(len(words) - 4):
+            ng = tuple(words[i : i + 5])
+            c = counts.get(ng, 0) + 1
+            if c >= max_5gram_repeats:
+                return False
+            counts[ng] = c
+    return True
+
+
+def _extract_shingle_hashes(text: str, k: int = 5) -> frozenset[int]:
+    words = re.findall(r"\w+", text.lower())
+    if len(words) < k:
+        return frozenset()
+    return frozenset(
+        int.from_bytes(
+            hashlib.blake2b(" ".join(words[i : i + k]).encode("utf-8"), digest_size=8).digest(),
+            "little",
+        )
+        for i in range(len(words) - k + 1)
+    )
+
+
+def _is_near_duplicate(
+    text: str,
+    seen_exact: set[str],
+    lsh_buckets: dict[tuple[int, int, int], list[frozenset[int]]],
+    *,
+    jaccard_threshold: float = 0.85,
+    max_bucket_size: int = 64,
+) -> bool:
+    """Deduplicación exacta + aproximada O(1) acotada usando LSH MinHash (4 bandas × 2 hashes de 64 bits)."""
+    exact_key = hashlib.sha1(text.strip().lower().encode("utf-8")).hexdigest()
+    if exact_key in seen_exact:
+        return True
+    shingles = _extract_shingle_hashes(text, k=5)
+    if shingles:
+        mins = [min(((a * h + b) & _MINHASH_MASK) for h in shingles) for a, b in _MINHASH_SEEDS]
+        band_keys = [(b_idx, mins[2 * b_idx], mins[2 * b_idx + 1]) for b_idx in range(4)]
+        for bk in band_keys:
+            for prev in lsh_buckets.get(bk, ()):
+                inter = len(shingles & prev)
+                union = len(shingles) + len(prev) - inter
+                if union > 0 and (inter / union) >= jaccard_threshold:
+                    return True
+        for bk in band_keys:
+            bucket = lsh_buckets.setdefault(bk, [])
+            if len(bucket) < max_bucket_size:
+                bucket.append(shingles)
+    seen_exact.add(exact_key)
+    return False
 
 HYBRID_SYSTEM_PROMPT = (
     "You are Basic-Lite TRACE, a calm, grounded, bilingual (English/Spanish) AI assistant and local coding agent "
@@ -203,7 +303,11 @@ def normalize_hf_messages_row(
         if role in ("user", "human"):
             pending_user = content
         elif role in ("assistant", "gpt", "model") and pending_user is not None:
-            if len(pending_user) > max_prompt_chars or len(content) > max_reply_chars:
+            if (
+                len(pending_user) > max_prompt_chars
+                or len(content) > max_reply_chars
+                or not is_clean_assistant_response(content)
+            ):
                 break
             has_think = "<think>" in content and "</think>" in content
             target = content if has_think else format_no_think_target(content)
@@ -251,6 +355,15 @@ def normalize_openthoughts_row(
     reasoning = str(row.get("deepseek_reasoning") or "").strip()
     solution = str(row.get("deepseek_solution") or "").strip()
     if problem and reasoning and solution:
+        if not is_clean_assistant_response(solution):
+            return None
+        if not is_clean_assistant_response(
+            reasoning,
+            max_5gram_repeats=8,
+            check_slop=False,
+            check_think_penalty=False,
+        ):
+            return None
         target = f"<think>\n{reasoning}\n</think>\n{solution}"
         if len(problem) + len(target) > max_total_chars:
             return None
@@ -289,7 +402,13 @@ def normalize_aya_spanish_row(
         return None
     inp = str(row.get("inputs") or "").strip()
     tgt = str(row.get("targets") or "").strip()
-    if not inp or not tgt or len(inp) > max_prompt_chars or len(tgt) > max_reply_chars:
+    if (
+        not inp
+        or not tgt
+        or len(inp) > max_prompt_chars
+        or len(tgt) > max_reply_chars
+        or not is_clean_assistant_response(tgt)
+    ):
         return None
     formatted = format_no_think_target(tgt)
     return HybridChatExample(
@@ -391,6 +510,51 @@ def load_hf_chat_examples(
         ex = normalize_hf_messages_row(row, example_id=f"hf_{seed}_{idx:06d}", source=dataset_id)
         if ex is not None:
             out.append(ex)
+    return out
+
+
+def normalize_gsm8k_row(row: dict[str, Any]) -> tuple[str, str, str] | None:
+    """
+    Extrae `(question, exact_number, reference_think_target)` de `openai/gsm8k` (`main`, `train`).
+    Mantiene separación estricta respecto al split `test` evaluado por `lm_eval`.
+    """
+    question = str(row.get("question") or "").strip()
+    raw_ans = str(row.get("answer") or "").strip()
+    if not question or "####" not in raw_ans:
+        return None
+    cot_part, final_part = raw_ans.rsplit("####", 1)
+    clean_num = final_part.strip().lstrip("$").replace(",", "")
+    if not clean_num or not re.fullmatch(r"-?\d+(?:\.\d+)?", clean_num):
+        return None
+    clean_cot = _GSM8K_CALC_TAG_RE.sub("", cot_part).strip()
+    if not clean_cot:
+        return None
+    ref_target = f"<think>\n{clean_cot}\n</think>\n<answer>{clean_num}</answer>"
+    return question, clean_num, ref_target
+
+
+def load_hf_gsm8k_rlvr_problems(
+    *,
+    max_samples: int = 128,
+    seed: int = 42,
+    shuffle_buffer: int = 1024,
+) -> list[tuple[str, str, str]]:
+    """Carga problemas reales de `openai/gsm8k` (`main`, `train`) para RLVR con varianza real."""
+    try:
+        from datasets import load_dataset  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError("Instala `datasets` (`pip install datasets`) para cargar GSM8K.") from exc
+
+    ds = load_dataset("openai/gsm8k", "main", split="train", streaming=True)
+    if shuffle_buffer > 0 and hasattr(ds, "shuffle"):
+        ds = ds.shuffle(seed=seed, buffer_size=shuffle_buffer)
+    out: list[tuple[str, str, str]] = []
+    for row in ds:
+        if len(out) >= max_samples:
+            break
+        parsed = normalize_gsm8k_row(row)
+        if parsed is not None:
+            out.append(parsed)
     return out
 
 
@@ -680,13 +844,19 @@ def build_hybrid_complete_dataset(
         + [ex for ex in hybrid_tir if ex.mode != "no_think"]
     )
 
+    seen_exact: set[str] = set()
+    lsh_buckets: dict[tuple[int, int, int], list[frozenset[int]]] = {}
+
     def _dedup(items: list[HybridChatExample]) -> list[HybridChatExample]:
-        seen: set[str] = set()
         unique: list[HybridChatExample] = []
         for item in items:
-            key = hashlib.sha1(item.user_prompt.strip().lower().encode("utf-8")).hexdigest()
-            if key not in seen:
-                seen.add(key)
+            if item.source == "natural_chat":
+                exact_key = hashlib.sha1(item.user_prompt.strip().lower().encode("utf-8")).hexdigest()
+                if exact_key not in seen_exact:
+                    seen_exact.add(exact_key)
+                    unique.append(item)
+                continue
+            if not _is_near_duplicate(item.user_prompt, seen_exact, lsh_buckets):
                 unique.append(item)
         return unique
 

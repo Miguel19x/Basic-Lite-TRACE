@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from scripts.run_chat_gate import build_arg_parser as build_chat_gate_parser
@@ -15,19 +16,27 @@ from scripts.run_external_eval import build_arg_parser as build_ext_eval_parser
 from scripts.run_external_eval import build_lm_eval_command
 from scripts.trace_agent import _StreamingBackendProxy
 from scripts.train_phase55_complete import (
-    build_arg_parser as build_phase55_parser,
-)
-from scripts.train_phase55_complete import (
+    apply_exact_lora_weight_soup,
     build_multiturn_sft_loss_mask,
     compute_dpo_loss,
+    interleave_rlvr_pools,
     normalize_ultrafeedback_pref_row,
     score_epistemic_rlvr_completion,
+    snapshot_lora_state,
     split_hybrid_train_val,
+    temporary_lora_weights,
+)
+from scripts.train_phase55_complete import (
+    build_arg_parser as build_phase55_parser,
 )
 from trace.eval.bench_4domains import GenerationResult
 from trace.reasoning.hybrid_dataset import (
+    HybridChatExample,
+    build_hybrid_complete_dataset,
     build_natural_chat_seed_examples,
+    is_clean_assistant_response,
     normalize_aya_spanish_row,
+    normalize_gsm8k_row,
     normalize_hf_messages_row,
     normalize_openthoughts_row,
 )
@@ -177,3 +186,151 @@ def test_score_epistemic_rlvr_completion_and_external_eval_cli() -> None:
     assert "pretrained=/tmp/m,dtype=bfloat16" in cmd
     assert "--apply_chat_template" in cmd
     assert "50" in cmd
+
+
+def test_is_clean_assistant_response_filters_slop_truncation_and_loops() -> None:
+    assert is_clean_assistant_response("Aquí tienes el código:\n```python\nprint(42)\n```")
+    assert is_clean_assistant_response("| Col A | Col B |\n|--------------------|--------------------|\n| 1 | 2 |")
+    assert is_clean_assistant_response("// ////////////////////\nmask = 0b0000000000000000_1111111111111111")
+    assert is_clean_assistant_response("Usa ``` para delimitar bloques de código en Markdown.")
+    assert not is_clean_assistant_response("")
+    assert not is_clean_assistant_response("```python\ndef broken():\n    return 1")
+    assert not is_clean_assistant_response("As an AI language model, I cannot do that.")
+    assert not is_clean_assistant_response("Como modelo de lenguaje de IA no puedo ayudarte.")
+    assert not is_clean_assistant_response("error " + "z" * 24)
+    assert not is_clean_assistant_response(" ".join(["the quick brown fox jumps"] * 7))
+    assert not is_clean_assistant_response("<think>" + " ".join(["looping step one two three"] * 4) + "</think>\n42")
+    assert (
+        normalize_openthoughts_row(
+            {
+                "problem": "Solve x+1=2",
+                "deepseek_reasoning": " ".join(["stuck repeating five word loop"] * 9),
+                "deepseek_solution": "1",
+            },
+            example_id="ot_loop",
+        )
+        is None
+    )
+
+
+def test_build_hybrid_dataset_near_deduplicates_hf_prompts() -> None:
+    base_prompt = (
+        "01 explain step by step how TCP three way handshake establishes a reliable connection "
+        "between a client and a server in computer networks today."
+    )
+    near_dup_prompt = (
+        "99 explain step by step how TCP three way handshake establishes a reliable connection "
+        "between a client and a server in computer networks today."
+    )
+    distinct_prompt = "Write a Python generator that yields Fibonacci numbers up to N."
+    pool = [
+        HybridChatExample("h1", "tulu3", "no_think", "en", "sys", base_prompt, "<think>\n</think>\nSYN, SYN-ACK, ACK."),
+        HybridChatExample(
+            "h2", "smoltalk", "no_think", "en", "sys", near_dup_prompt, "<think>\n</think>\nSYN, SYN-ACK, ACK!"
+        ),
+        HybridChatExample("h3", "code", "no_think", "en", "sys", distinct_prompt, "<think>\n</think>\ndef fib(): pass"),
+    ]
+    ds = build_hybrid_complete_dataset(pool, [], target_chat_ratio=1.0, seed=7)
+    ids = {ex.example_id for ex in ds}
+    assert "h1" in ids
+    assert "h2" not in ids
+    assert "h3" in ids
+
+
+def test_normalize_gsm8k_row_strips_calc_tags_and_formats_answer() -> None:
+    parsed = normalize_gsm8k_row(
+        {
+            "question": "A shop sells 15 boxes of 80 pencils each. How many pencils?",
+            "answer": "15 * 80 = <<15*80=1200>>1200 pencils.\n#### $1,200",
+        }
+    )
+    assert parsed is not None
+    q, num, target = parsed
+    assert "15 boxes" in q
+    assert num == "1200"
+    assert "<<" not in target and ">>" not in target
+    assert "<think>\n15 * 80 = 1200 pencils.\n</think>\n<answer>1200</answer>" == target
+    assert score_epistemic_rlvr_completion("<think>ok</think>\n<answer>$1,200</answer>", "1200") > 1.0
+    assert score_epistemic_rlvr_completion("<think>ok</think>\n<answer>1200.0</answer>", "1200") > 1.0
+    assert normalize_gsm8k_row({"question": "x", "answer": "no marker"}) is None
+    assert normalize_gsm8k_row({"question": None, "answer": "1+1\n#### 2"}) is None
+    assert normalize_gsm8k_row({"question": "x", "answer": "steps\n#### approx five"}) is None
+
+
+def test_ultrafeedback_judge_score_filter_and_exact_lora_weight_soup() -> None:
+    base_row = {
+        "prompt": "What is HTTP 404?",
+        "chosen": [{"role": "assistant", "content": "HTTP 404 means the requested resource was not found."}],
+        "rejected": [{"role": "assistant", "content": "HTTP 404 means server crash."}],
+    }
+    assert normalize_ultrafeedback_pref_row({**base_row, "score_chosen": 7.5, "score_rejected": 2.0}) is None
+    assert normalize_ultrafeedback_pref_row({**base_row, "score_chosen": 9.0, "score_rejected": 8.0}) is None
+    assert normalize_ultrafeedback_pref_row({**base_row, "score_chosen": float("nan"), "score_rejected": 2.0}) is None
+    assert (
+        normalize_ultrafeedback_pref_row(
+            {
+                **base_row,
+                "chosen": [{"role": "assistant", "content": "As an AI language model, HTTP 404 means not found."}],
+                "score_chosen": 9.5,
+                "score_rejected": 2.0,
+            }
+        )
+        is None
+    )
+    assert normalize_ultrafeedback_pref_row({**base_row, "score_chosen": 9.0, "score_rejected": 6.0}) is not None
+
+    class _FakeLoRALayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base_layer = torch.nn.Linear(2, 2, bias=False)
+            self.base_layer.weight.requires_grad_(False)
+            self.lora_A = torch.nn.ModuleDict({"default": torch.nn.Linear(2, 2, bias=False)})
+            self.lora_B = torch.nn.ModuleDict({"default": torch.nn.Linear(2, 2, bias=False)})
+            self.active_adapter = "default"
+            self.scaling = {"default": 2.0}
+            self.merged = False
+            self.fan_in_fan_out = False
+
+    mod = _FakeLoRALayer()
+    with torch.no_grad():
+        mod.base_layer.weight.copy_(torch.eye(2))
+        mod.lora_A["default"].weight.copy_(torch.tensor([[1.0, 0.0], [0.0, 1.0]]))
+        mod.lora_B["default"].weight.copy_(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+    sft_snap = snapshot_lora_state(mod)
+    a_sft = mod.lora_A["default"].weight.detach().clone()
+    b_sft = mod.lora_B["default"].weight.detach().clone()
+
+    with torch.no_grad():
+        mod.lora_A["default"].weight.copy_(torch.tensor([[2.0, 1.0], [0.0, 3.0]]))
+        mod.lora_B["default"].weight.copy_(torch.tensor([[0.0, 1.0], [2.0, 1.0]]))
+    a_post = mod.lora_A["default"].weight.detach().clone()
+    b_post = mod.lora_B["default"].weight.detach().clone()
+
+    with temporary_lora_weights(mod, sft_snap):
+        assert torch.allclose(mod.lora_A["default"].weight, a_sft)
+    assert torch.allclose(mod.lora_A["default"].weight, a_post)
+
+    expected_w = torch.eye(2) + 2.0 * (0.70 * (b_post @ a_post) + 0.30 * (b_sft @ a_sft))
+    assert apply_exact_lora_weight_soup(mod, sft_snap, alpha=0.30) is True
+    assert torch.allclose(mod.base_layer.weight, expected_w, atol=1e-5)
+    assert torch.allclose(mod.lora_B["default"].weight, torch.zeros_like(b_post))
+    assert apply_exact_lora_weight_soup(mod, sft_snap, alpha=0.0) is False
+    with pytest.raises(ValueError):
+        apply_exact_lora_weight_soup(mod, sft_snap, alpha=1.5)
+
+    interleaved = interleave_rlvr_pools(
+        [("g1", "1", "r1"), ("g2", "2", "r2")],
+        [("t1", "3", "r3"), ("t2", "4", "r4")],
+        seed=42,
+    )
+    assert [is_tir for _, _, _, is_tir in interleaved] == [False, True, False, True]
+
+    args = build_phase55_parser().parse_args([])
+    assert args.lora_r == 32
+    assert args.lora_alpha == 64
+    assert args.soup_alpha == 0.30
+    assert args.min_dpo_chosen_score == 8.0
+    assert args.min_dpo_margin == 2.0
+    assert args.rlvr_gsm8k_samples == 128
+    assert args.rlvr_max_new_tokens == 320
+    assert args.on_policy_dpo_max_steps == 24

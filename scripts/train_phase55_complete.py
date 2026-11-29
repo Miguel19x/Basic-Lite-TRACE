@@ -25,8 +25,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import random
+import re
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -50,8 +52,10 @@ from trace.reasoning.hybrid_dataset import (
     build_natural_chat_seed_examples,
     format_hybrid_llama3_prompt,
     format_no_think_target,
+    is_clean_assistant_response,
     load_hf_aya_spanish_examples,
     load_hf_chat_examples,
+    load_hf_gsm8k_rlvr_problems,
     load_hf_openthoughts_examples,
 )
 from trace.reasoning.rewards import (
@@ -120,6 +124,18 @@ def build_multiturn_sft_loss_mask(
     return ids, min(first_prompt_len, len(ids)), mask
 
 
+def _normalize_numeric_candidate(completion: str, expected_answer: str) -> str:
+    """Normaliza comas, signo `$` y `.0` entero en respuestas numéricas (ej. GSM8K `$1,200` -> `1200`)."""
+    exp_clean = expected_answer.strip()
+    if not re.fullmatch(r"-?\d+(?:\.\d+)?", exp_clean):
+        return completion
+    normalized = re.sub(r"\$(?=\s*-?\d)", "", completion)
+    normalized = re.sub(r"(?<=\d),(?=\d{3}\b)", "", normalized)
+    if "." not in exp_clean:
+        normalized = re.sub(r"\b(-?\d+)\.0+\b", r"\1", normalized)
+    return normalized
+
+
 def score_epistemic_rlvr_completion(
     completion: str,
     expected_answer: str,
@@ -127,11 +143,8 @@ def score_epistemic_rlvr_completion(
     confidence: float = 0.7,
 ) -> float:
     """Combina exactitud verificada + recompensa epistémica propia (Brier) + anti-bucle para RLVR."""
-    import re
-
-    ans_matches = re.findall(r"<answer>(.*?)</answer>", completion, flags=re.DOTALL | re.IGNORECASE)
-    extracted = ans_matches[-1].strip() if ans_matches else completion.strip()
-    is_correct = grade_answer(extracted, expected_answer)
+    norm_comp = _normalize_numeric_candidate(completion, expected_answer)
+    is_correct = grade_answer(norm_comp, expected_answer)
     action = "answer_verified" if is_correct else "answer_wrong"
     base = score_epistemic_decision(action, is_solvable=True, is_ambiguous=False, confidence=confidence)
     loop_pen = compute_degenerate_loop_penalty(completion)
@@ -159,27 +172,146 @@ def normalize_ultrafeedback_pref_row(
     *,
     max_prompt_chars: int = 1200,
     max_reply_chars: int = 1200,
+    min_chosen_score: float = 8.0,
+    min_score_margin: float = 2.0,
 ) -> tuple[str, str, str] | None:
-    """Extrae `(prompt, chosen_target, rejected_target)` de `HuggingFaceH4/ultrafeedback_binarized`."""
-    prompt = str(row.get("prompt", "")).strip()
+    """Extrae `(prompt, chosen_target, rejected_target)` filtrando por score GPT-4 (escala 1–10) y anti-slop."""
+    prompt = str(row.get("prompt") or "").strip()
     chosen_msgs = row.get("chosen")
     rejected_msgs = row.get("rejected")
     if not prompt or not isinstance(chosen_msgs, list) or not isinstance(rejected_msgs, list):
         return None
 
+    score_c = row.get("score_chosen")
+    score_r = row.get("score_rejected")
+    if isinstance(score_c, (int, float)) and isinstance(score_r, (int, float)):
+        sc_f, sr_f = float(score_c), float(score_r)
+        if not (math.isfinite(sc_f) and math.isfinite(sr_f)):
+            return None
+        if sc_f < min_chosen_score or (sc_f - sr_f) < min_score_margin:
+            return None
+
     def _last_assistant(msgs: list[Any]) -> str:
         for m in reversed(msgs):
-            if isinstance(m, dict) and str(m.get("role", "")).lower() == "assistant":
-                return str(m.get("content", "")).strip()
+            if isinstance(m, dict) and str(m.get("role") or "").lower() == "assistant":
+                return str(m.get("content") or "").strip()
         return ""
 
     chosen_txt = _last_assistant(chosen_msgs)
     rejected_txt = _last_assistant(rejected_msgs)
     if not chosen_txt or not rejected_txt or chosen_txt == rejected_txt:
         return None
+    if not is_clean_assistant_response(chosen_txt):
+        return None
     if len(prompt) > max_prompt_chars or len(chosen_txt) > max_reply_chars or len(rejected_txt) > max_reply_chars:
         return None
     return prompt, format_no_think_target(chosen_txt), format_no_think_target(rejected_txt)
+
+
+def snapshot_lora_state(model: Any) -> dict[str, torch.Tensor]:
+    """Captura una copia en CPU de los pesos LoRA entrenables (para referencia KL post-SFT y LoRA Soup exacto)."""
+    return {name: p.detach().cpu().clone() for name, p in model.named_parameters() if p.requires_grad}
+
+
+@contextmanager
+def temporary_lora_weights(model: Any, snapshot: dict[str, torch.Tensor] | None):
+    """Sustituye temporalmente los pesos LoRA en memoria por `snapshot` (política de referencia post-SFT)."""
+    if not snapshot:
+        yield
+        return
+    was_training = bool(getattr(model, "training", False))
+    saved_live: dict[str, torch.Tensor] = {}
+    named_params = dict(model.named_parameters())
+    with torch.no_grad():
+        for name, ref_t in snapshot.items():
+            p = named_params.get(name)
+            if p is not None:
+                saved_live[name] = p.detach().cpu().clone()
+                p.copy_(ref_t.to(device=p.device, dtype=p.dtype))
+    if hasattr(model, "eval"):
+        model.eval()
+    try:
+        yield
+    finally:
+        with torch.no_grad():
+            for name, live_t in saved_live.items():
+                p = named_params.get(name)
+                if p is not None:
+                    p.copy_(live_t.to(device=p.device, dtype=p.dtype))
+        if was_training and hasattr(model, "train"):
+            model.train()
+
+
+def apply_exact_lora_weight_soup(
+    model: Any,
+    sft_lora_state: dict[str, torch.Tensor] | None,
+    *,
+    alpha: float,
+) -> bool:
+    """
+    Aplica *LoRA Soup* exacto en espacio de pesos (sin términos cruzados cuadráticos `B_post @ A_sft`):
+      `W_base += s * ((1 - alpha) * (B_post @ A_post) + alpha * (B_sft @ A_sft))`
+    y pone a cero `lora_B` para que el `merge_and_unload()` posterior solo desenvuelva PEFT.
+    """
+    if not (0.0 <= float(alpha) <= 1.0):
+        raise ValueError(f"soup alpha debe estar en [0.0, 1.0], recibido: {alpha}")
+    if not sft_lora_state or alpha <= 0.0:
+        return False
+
+    merged_layers = 0
+    with torch.no_grad():
+        for mod_name, mod in model.named_modules():
+            if not (hasattr(mod, "base_layer") and hasattr(mod, "lora_A") and hasattr(mod, "lora_B")):
+                continue
+            if getattr(mod, "merged", False):
+                continue
+            active_raw = getattr(mod, "active_adapter", "default")
+            adapter = active_raw[0] if isinstance(active_raw, (list, tuple)) and active_raw else str(active_raw)
+            if adapter not in mod.lora_A or adapter not in mod.lora_B:
+                continue
+            prefix = f"{mod_name}." if mod_name else ""
+            key_a = f"{prefix}lora_A.{adapter}.weight"
+            key_b = f"{prefix}lora_B.{adapter}.weight"
+            if key_a not in sft_lora_state or key_b not in sft_lora_state:
+                continue
+
+            base_w = mod.base_layer.weight
+            a_post = mod.lora_A[adapter].weight.detach().float()
+            b_post = mod.lora_B[adapter].weight.detach().float()
+            a_sft = sft_lora_state[key_a].to(device=base_w.device, dtype=torch.float32)
+            b_sft = sft_lora_state[key_b].to(device=base_w.device, dtype=torch.float32)
+            scaling_map = getattr(mod, "scaling", {})
+            scale = float(scaling_map.get(adapter, 1.0) if isinstance(scaling_map, dict) else scaling_map)
+
+            delta = scale * ((1.0 - float(alpha)) * (b_post @ a_post) + float(alpha) * (b_sft @ a_sft))
+            if getattr(mod, "fan_in_fan_out", False):
+                delta = delta.transpose(0, 1)
+            base_w.add_(delta.to(device=base_w.device, dtype=base_w.dtype))
+            mod.lora_B[adapter].weight.zero_()
+            merged_layers += 1
+    return merged_layers > 0
+
+
+def interleave_rlvr_pools(
+    gsm8k_pool: list[tuple[str, str, str]],
+    tir_pool: list[tuple[str, str, str]],
+    *,
+    seed: int = 42,
+) -> list[tuple[str, str, str, bool]]:
+    """Baraja e intercala 50/50 problemas GSM8K (`is_tir=False`) y TIR (`is_tir=True`) para RLVR."""
+    rng = random.Random(seed)
+    g_copy = [(p, a, ref, False) for p, a, ref in gsm8k_pool]
+    t_copy = [(p, a, ref, True) for p, a, ref in tir_pool]
+    rng.shuffle(g_copy)
+    rng.shuffle(t_copy)
+    out: list[tuple[str, str, str, bool]] = []
+    n_min = min(len(g_copy), len(t_copy))
+    for i in range(n_min):
+        out.append(g_copy[i])
+        out.append(t_copy[i])
+    out.extend(g_copy[n_min:])
+    out.extend(t_copy[n_min:])
+    return out
 
 
 def compute_dpo_loss(
@@ -207,28 +339,46 @@ def _sequence_completion_logp(
     prompt_len: int,
     *,
     autocast_ctx: Any,
+    token_mask: list[int] | None = None,
 ) -> torch.Tensor:
-    """Suma de log-probabilidades sobre completado usando `gather_token_logprobs` (sin tensor FP32 [B,T,V])."""
+    """Suma de log-probabilidades sobre completado (respetando máscara anti-`<tool_response>` si se aporta)."""
     with autocast_ctx():
         logits = model(input_ids=input_ids).logits
     tok_lp = gather_token_logprobs(logits, input_ids)
+    if token_mask is not None:
+        m = torch.tensor([token_mask[1 : tok_lp.shape[1] + 1]], dtype=tok_lp.dtype, device=tok_lp.device)
+        return (tok_lp * m).sum(dim=-1)
     start = max(0, prompt_len - 1)
     return tok_lp[:, start:].sum(dim=-1)
 
 
-def load_ultrafeedback_prefs(max_pairs: int = 512) -> list[tuple[str, str, str]]:
-    """Carga pares de preferencia de `HuggingFaceH4/ultrafeedback_binarized` (`train_prefs`, streaming)."""
+def load_ultrafeedback_prefs(
+    max_pairs: int = 512,
+    *,
+    min_chosen_score: float = 8.0,
+    min_score_margin: float = 2.0,
+    max_rows_scanned: int = 20000,
+    seed: int = 42,
+    shuffle_buffer: int = 2048,
+) -> list[tuple[str, str, str]]:
+    """Carga pares filtrados de alta calidad (escala 1–10) de `HuggingFaceH4/ultrafeedback_binarized` (`train_prefs`)."""
     try:
         from datasets import load_dataset  # type: ignore[import-not-found]
     except ImportError as exc:
         raise RuntimeError("DPO requiere `datasets` (`pip install datasets`).") from exc
 
     ds = load_dataset("HuggingFaceH4/ultrafeedback_binarized", split="train_prefs", streaming=True)
+    if shuffle_buffer > 0 and hasattr(ds, "shuffle"):
+        ds = ds.shuffle(seed=seed, buffer_size=shuffle_buffer)
     pairs: list[tuple[str, str, str]] = []
-    for row in ds:
-        if len(pairs) >= max_pairs:
+    for idx, row in enumerate(ds):
+        if len(pairs) >= max_pairs or (max_rows_scanned > 0 and idx >= max_rows_scanned):
             break
-        norm = normalize_ultrafeedback_pref_row(row)
+        norm = normalize_ultrafeedback_pref_row(
+            row,
+            min_chosen_score=min_chosen_score,
+            min_score_margin=min_score_margin,
+        )
         if norm is not None:
             pairs.append(norm)
     return pairs
@@ -251,7 +401,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--aya-es-samples",
         type=int,
         default=2500,
-        help="Muestras humanas en español real (CohereForAI/aya_dataset)",
+        help="Muestras humanas en español real (CohereLabs/aya_dataset)",
     )
     parser.add_argument("--num-math", type=int, default=600)
     parser.add_argument("--num-code", type=int, default=400)
@@ -266,17 +416,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dpo-steps", type=int, default=240, help="Pasos DPO sobre UltraFeedback (0 desactiva)")
     parser.add_argument("--dpo-beta", type=float, default=0.1)
     parser.add_argument("--dpo-lr", type=float, default=5e-5)
+    parser.add_argument("--min-dpo-chosen-score", type=float, default=8.0, help="Score mínimo GPT-4 (1-10) en UltraFeedback")
+    parser.add_argument("--min-dpo-margin", type=float, default=2.0, help="Margen mínimo chosen-rejected (1-10) en UltraFeedback")
     parser.add_argument(
         "--rlvr-steps",
         type=int,
         default=24,
-        help="Etapa 3 opcional: RLVR epistémico selectivo con corte en varianza 0 (0 desactiva)",
+        help="Etapa 3 opcional: RLVR epistémico sobre GSM8K + TIR con corte en varianza 0 (0 desactiva)",
     )
+    parser.add_argument("--rlvr-gsm8k-samples", type=int, default=128, help="Problemas reales openai/gsm8k train para RLVR")
     parser.add_argument("--rlvr-group-size", type=int, default=4)
-    parser.add_argument("--rlvr-max-new-tokens", type=int, default=160)
+    parser.add_argument("--rlvr-max-new-tokens", type=int, default=320)
     parser.add_argument("--rlvr-max-zero-var-streak", type=int, default=6)
-    parser.add_argument("--lora-r", type=int, default=16)
-    parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument("--on-policy-dpo-max-steps", type=int, default=24, help="Pasos DPO on-policy sobre fallos reales de RLVR")
+    parser.add_argument("--lora-r", type=int, default=32)
+    parser.add_argument("--lora-alpha", type=int, default=64)
+    parser.add_argument(
+        "--soup-alpha",
+        type=float,
+        default=0.30,
+        help="Mezcla LoRA Soup exacta en pesos (0.0 desactiva; 0.30 mezcla 0.70 post-DPO/RLVR + 0.30 mejor SFT)",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--max-wall-hours", type=float, default=6.0)
@@ -419,60 +579,145 @@ def main(argv: list[str] | None = None) -> None:
         early_stop_patience=args.early_stop_patience,
     )
 
-    dpo_metrics: list[dict[str, float]] = []
-    if args.dpo_steps > 0 and not sft_res["stopped_early_wall_budget"]:
-        prefs = load_ultrafeedback_prefs(max_pairs=max(64, args.dpo_steps))
-        dpo_opt = torch.optim.AdamW(trainable_params, lr=args.dpo_lr, weight_decay=0.01)
-        model.train()
-        dpo_opt.zero_grad()
-        for step in range(min(args.dpo_steps, len(prefs))):
-            p_txt, chosen_txt, rej_txt = prefs[step]
+    del optimizer
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    sft_best_lora_state = (
+        snapshot_lora_state(model)
+        if (args.dpo_steps > 0 or args.rlvr_steps > 0 or args.soup_alpha > 0.0)
+        else None
+    )
+
+    def _within_wall_budget() -> bool:
+        return (time.perf_counter() - t0) < (args.max_wall_hours * 3600.0)
+
+    def _run_dpo_pairs(
+        pairs: list[tuple[str, str, str]],
+        max_steps: int,
+        tag: str,
+    ) -> list[dict[str, float]]:
+        metrics_out: list[dict[str, float]] = []
+        if not pairs or max_steps <= 0:
+            return metrics_out
+
+        valid_items: list[tuple[list[int], list[int], int, list[int], list[int]]] = []
+        for p_txt, chosen_txt, rej_txt in pairs:
+            if len(valid_items) >= max_steps:
+                break
             chat_p = format_hybrid_llama3_prompt(HYBRID_SYSTEM_PROMPT, p_txt)
             p_ids = tokenizer.encode(chat_p, add_special_tokens=False)
-            c_ids = (p_ids + tokenizer.encode(chosen_txt, add_special_tokens=False) + [stop_id])[: args.max_seq_len]
-            r_ids = (p_ids + tokenizer.encode(rej_txt, add_special_tokens=False) + [stop_id])[: args.max_seq_len]
-            if len(c_ids) <= len(p_ids) + 1 or len(r_ids) <= len(p_ids) + 1:
+            c_ids, _, c_mask = build_tool_response_loss_mask(
+                tokenizer, p_ids, chosen_txt, args.max_seq_len, stop_id=stop_id
+            )
+            r_ids, _, r_mask = build_tool_response_loss_mask(
+                tokenizer, p_ids, rej_txt, args.max_seq_len, stop_id=stop_id
+            )
+            if sum(c_mask) <= 0 or sum(r_mask) <= 0 or len(c_ids) <= 1 or len(r_ids) <= 1:
                 continue
-            cx = torch.tensor([c_ids], dtype=torch.long, device=device)
-            rx = torch.tensor([r_ids], dtype=torch.long, device=device)
-            with torch.no_grad(), model.disable_adapter():
-                ref_c = _sequence_completion_logp(model, cx, len(p_ids), autocast_ctx=_autocast_ctx)
-                ref_r = _sequence_completion_logp(model, rx, len(p_ids), autocast_ctx=_autocast_ctx)
-            pol_c = _sequence_completion_logp(model, cx, len(p_ids), autocast_ctx=_autocast_ctx)
-            pol_r = _sequence_completion_logp(model, rx, len(p_ids), autocast_ctx=_autocast_ctx)
-            loss, m = compute_dpo_loss(pol_c, pol_r, ref_c, ref_r, beta=args.dpo_beta)
-            if not math.isfinite(m["dpo_loss"]):
+            valid_items.append((c_ids, r_ids, len(p_ids), c_mask, r_mask))
+
+        if not valid_items:
+            return metrics_out
+
+        dpo_opt = torch.optim.AdamW(trainable_params, lr=args.dpo_lr, weight_decay=0.01)
+        limit = len(valid_items)
+        step_done = 0
+        aborted = False
+        for win_start in range(0, limit, 4):
+            if not _within_wall_budget():
                 break
-            (loss / 4.0).backward()
-            if (step + 1) % 4 == 0 or (step + 1) == min(args.dpo_steps, len(prefs)):
+            window = valid_items[win_start : win_start + 4]
+            win_scale = float(len(window))
+            dpo_opt.zero_grad(set_to_none=True)
+            win_had_grad = False
+            for c_ids, r_ids, p_len, c_mask, r_mask in window:
+                cx = torch.tensor([c_ids], dtype=torch.long, device=device)
+                rx = torch.tensor([r_ids], dtype=torch.long, device=device)
+                with torch.no_grad(), temporary_lora_weights(model, sft_best_lora_state):
+                    ref_c = _sequence_completion_logp(
+                        model, cx, p_len, autocast_ctx=_autocast_ctx, token_mask=c_mask
+                    )
+                    ref_r = _sequence_completion_logp(
+                        model, rx, p_len, autocast_ctx=_autocast_ctx, token_mask=r_mask
+                    )
+                model.train()
+                pol_c = _sequence_completion_logp(
+                    model, cx, p_len, autocast_ctx=_autocast_ctx, token_mask=c_mask
+                )
+                pol_r = _sequence_completion_logp(
+                    model, rx, p_len, autocast_ctx=_autocast_ctx, token_mask=r_mask
+                )
+                loss, m = compute_dpo_loss(pol_c, pol_r, ref_c, ref_r, beta=args.dpo_beta)
+                if not math.isfinite(m["dpo_loss"]):
+                    dpo_opt.zero_grad(set_to_none=True)
+                    aborted = True
+                    break
+                (loss / win_scale).backward()
+                win_had_grad = True
+                step_done += 1
+                metrics_out.append(m)
+                if step_done % 40 == 0 or step_done == limit:
+                    print(
+                        f"[{tag} {step_done}/{limit}] loss={m['dpo_loss']:.4f} "
+                        f"margin={m['reward_margin']:.3f} pref_acc={m['pref_acc']:.2f}",
+                        flush=True,
+                    )
+            if aborted:
+                break
+            if win_had_grad:
                 torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 dpo_opt.step()
-                dpo_opt.zero_grad()
-            dpo_metrics.append(m)
-            if (step + 1) % 40 == 0:
-                print(
-                    f"[DPO {step + 1}/{args.dpo_steps}] loss={m['dpo_loss']:.4f} "
-                    f"margin={m['reward_margin']:.3f} pref_acc={m['pref_acc']:.2f}",
-                    flush=True,
-                )
+                dpo_opt.zero_grad(set_to_none=True)
+        del dpo_opt
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        return metrics_out
 
-    # 3. Etapa opcional RLVR epistémico selectivo (con corte automático en varianza 0)
+    dpo_metrics: list[dict[str, float]] = []
+    if args.dpo_steps > 0 and not sft_res["stopped_early_wall_budget"] and _within_wall_budget():
+        prefs = load_ultrafeedback_prefs(
+            max_pairs=max(64, args.dpo_steps),
+            min_chosen_score=args.min_dpo_chosen_score,
+            min_score_margin=args.min_dpo_margin,
+            seed=args.seed,
+        )
+        dpo_metrics = _run_dpo_pairs(prefs, args.dpo_steps, "DPO")
+
+    # 3. Etapa opcional RLVR epistémico sobre GSM8K real + TIR intercalados 50/50 + minería on-policy
     rlvr_metrics: list[dict[str, float]] = []
+    on_policy_dpo_metrics: list[dict[str, float]] = []
+    mined_on_policy_pairs: list[tuple[str, str, str]] = []
+    mined_prompts_seen: set[str] = set()
     rlvr_skipped = 0
     rlvr_stopped_early = False
-    rlvr_verifiable = select_grpo_verifiable_examples(tir_examples)
-    if args.rlvr_steps > 0 and rlvr_verifiable and not sft_res["stopped_early_wall_budget"]:
+    rlvr_pool: list[tuple[str, str, str, bool]] = []
+    if args.rlvr_steps > 0 and not sft_res["stopped_early_wall_budget"] and _within_wall_budget():
+        gsm_items = (
+            load_hf_gsm8k_rlvr_problems(max_samples=args.rlvr_gsm8k_samples, seed=args.seed)
+            if args.rlvr_gsm8k_samples > 0
+            else []
+        )
+        tir_items: list[tuple[str, str, str]] = []
+        for ex in select_grpo_verifiable_examples(tir_examples):
+            clean_p = ex.prompt
+            if clean_p.startswith("<skill ") and "</skill>" in clean_p:
+                clean_p = clean_p.split("</skill>", 1)[1].lstrip()
+            tir_items.append((clean_p, ex.answer, ex.formatted_target))
+        rlvr_pool = interleave_rlvr_pools(gsm_items, tir_items, seed=args.seed)
+
+    if args.rlvr_steps > 0 and rlvr_pool and not sft_res["stopped_early_wall_budget"] and _within_wall_budget():
         reg_calc = TIRToolRegistry()
         rlvr_opt = torch.optim.AdamW(trainable_params, lr=args.dpo_lr, weight_decay=0.01)
         pad_id = int(tokenizer.pad_token_id)
         zero_streak = 0
         for step in range(args.rlvr_steps):
-            ex = rlvr_verifiable[step % len(rlvr_verifiable)]
-            clean_prompt = ex.prompt
-            if clean_prompt.startswith("<skill ") and "</skill>" in clean_prompt:
-                clean_prompt = clean_prompt.split("</skill>", 1)[1].lstrip()
+            if not _within_wall_budget():
+                break
+            clean_prompt, expected_ans, ref_chosen, is_tir_item = rlvr_pool[step % len(rlvr_pool)]
             p_ids = tokenizer.encode(format_hybrid_llama3_prompt(HYBRID_SYSTEM_PROMPT, clean_prompt), add_special_tokens=False)
             p_tensor = torch.tensor([p_ids], dtype=torch.long, device=device)
+            p_mask = torch.ones_like(p_tensor)
             p_len = len(p_ids)
             model.eval()
             if hasattr(model, "gradient_checkpointing_disable"):
@@ -481,6 +726,7 @@ def main(argv: list[str] | None = None) -> None:
             with torch.no_grad():
                 gen_out = model.generate(
                     input_ids=p_tensor.expand(args.rlvr_group_size, -1),
+                    attention_mask=p_mask.expand(args.rlvr_group_size, -1),
                     max_new_tokens=args.rlvr_max_new_tokens,
                     do_sample=True,
                     temperature=0.7,
@@ -495,14 +741,36 @@ def main(argv: list[str] | None = None) -> None:
 
             gen_seqs = gen_out.detach().cpu().tolist()
             rewards: list[float] = []
+            failed_sample: str | None = None
+            best_passing_sample: str | None = None
+            best_passing_score = float("-inf")
             for g in range(args.rlvr_group_size):
-                comp = tokenizer.decode(gen_seqs[g][p_len:], skip_special_tokens=True)
-                parsed = _extract_json_object(comp)
-                if parsed and parsed.get("tool") == "calc" and isinstance(parsed.get("args"), dict):
-                    res = reg_calc.dispatch("calc", parsed["args"])
-                    if res.get("ok") and "<answer>" not in comp:
-                        comp = f"{comp}\n<answer>{res['result']}</answer>"
-                rewards.append(score_epistemic_rlvr_completion(comp, ex.answer))
+                raw_comp = tokenizer.decode(gen_seqs[g][p_len:], skip_special_tokens=True)
+                eval_comp = raw_comp
+                if is_tir_item:
+                    parsed = _extract_json_object(raw_comp)
+                    if parsed and parsed.get("tool") == "calc" and isinstance(parsed.get("args"), dict):
+                        res = reg_calc.dispatch("calc", parsed["args"])
+                        if res.get("ok") and "<answer>" not in raw_comp:
+                            eval_comp = f"{raw_comp}\n<answer>{res['result']}</answer>"
+                sc = score_epistemic_rlvr_completion(eval_comp, expected_ans)
+                rewards.append(sc)
+                raw_clean = raw_comp.strip()
+                if sc < 0.0 and failed_sample is None and raw_clean:
+                    failed_sample = raw_clean
+                elif sc > 0.0 and raw_clean and sc > best_passing_score:
+                    best_passing_score = sc
+                    best_passing_sample = raw_clean
+
+            if (
+                failed_sample is not None
+                and clean_prompt not in mined_prompts_seen
+                and len(mined_on_policy_pairs) < max(0, args.on_policy_dpo_max_steps)
+            ):
+                chosen_for_dpo = best_passing_sample if best_passing_sample is not None else ref_chosen
+                if chosen_for_dpo != failed_sample:
+                    mined_prompts_seen.add(clean_prompt)
+                    mined_on_policy_pairs.append((clean_prompt, chosen_for_dpo, failed_sample))
 
             adv_list = compute_grpo_advantages(rewards)
             if should_skip_zero_variance_grpo_step(adv_list):
@@ -533,24 +801,42 @@ def main(argv: list[str] | None = None) -> None:
 
             with torch.no_grad(), _autocast_ctx():
                 log_old = gather_token_logprobs(model(input_ids=gen_out).logits, gen_out)
-                with model.disable_adapter():
+                with temporary_lora_weights(model, sft_best_lora_state):
                     log_ref = gather_token_logprobs(model(input_ids=gen_out).logits, gen_out)
 
             model.train()
-            rlvr_opt.zero_grad()
+            rlvr_opt.zero_grad(set_to_none=True)
             with _autocast_ctx():
                 log_new = gather_token_logprobs(model(input_ids=gen_out).logits, gen_out)
                 loss, m = grpo_policy_loss(log_new, log_old, log_ref, adv_t, comp_mask, kl_beta=0.04)
             if not math.isfinite(m["loss"]):
+                rlvr_opt.zero_grad(set_to_none=True)
                 print(f"[RLVR ABORT] Pérdida no finita en paso {step + 1}; conservando pesos previos.", flush=True)
                 break
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
             rlvr_opt.step()
-            rlvr_opt.zero_grad()
+            rlvr_opt.zero_grad(set_to_none=True)
             m["mean_reward"] = sum(rewards) / len(rewards)
             rlvr_metrics.append(m)
 
+        del rlvr_opt
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        if mined_on_policy_pairs and args.on_policy_dpo_max_steps > 0 and _within_wall_budget():
+            on_policy_dpo_metrics = _run_dpo_pairs(
+                mined_on_policy_pairs,
+                args.on_policy_dpo_max_steps,
+                "ON-POLICY DPO",
+            )
+
+    post_sft_updated = bool(dpo_metrics or rlvr_metrics or on_policy_dpo_metrics)
+    soup_applied = (
+        apply_exact_lora_weight_soup(model, sft_best_lora_state, alpha=args.soup_alpha)
+        if post_sft_updated
+        else False
+    )
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     model = model.merge_and_unload()
@@ -578,6 +864,9 @@ def main(argv: list[str] | None = None) -> None:
                 "rlvr_steps_completed": len(rlvr_metrics),
                 "rlvr_skipped_zero_var": rlvr_skipped,
                 "rlvr_stopped_early_zero_var": rlvr_stopped_early,
+                "on_policy_dpo_steps": len(on_policy_dpo_metrics),
+                "lora_soup_applied": soup_applied,
+                "soup_alpha": args.soup_alpha,
                 "rlvr_last_metrics": rlvr_metrics[-1] if rlvr_metrics else {},
                 "saved_dir": str(out_dir),
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
