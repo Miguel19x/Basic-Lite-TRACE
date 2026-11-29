@@ -53,6 +53,11 @@ class HybridChatExample:
     system_prompt: str
     user_prompt: str
     assistant_target: str
+    turns: tuple[tuple[str, str], ...] = ()
+
+    def effective_turns(self) -> tuple[tuple[str, str], ...]:
+        """Devuelve todos los turnos `(user, assistant)` de la conversación (1 o más)."""
+        return self.turns if self.turns else ((self.user_prompt, self.assistant_target),)
 
 
 def format_no_think_target(reply: str) -> str:
@@ -163,6 +168,13 @@ def build_natural_chat_seed_examples() -> list[HybridChatExample]:
     return out
 
 
+def _normalize_thought_tags(text: str) -> str:
+    """Normaliza etiquetas de pensamiento estilo Bespoke/OpenThoughts (`<|begin_of_thought|>`) a `<think>`."""
+    out = text.replace("<|begin_of_thought|>", "<think>").replace("<|end_of_thought|>", "</think>")
+    out = out.replace("<|begin_of_solution|>", "").replace("<|end_of_solution|>", "")
+    return out.strip()
+
+
 def normalize_hf_messages_row(
     row: dict[str, Any],
     *,
@@ -170,47 +182,183 @@ def normalize_hf_messages_row(
     source: str,
     max_prompt_chars: int = 1600,
     max_reply_chars: int = 1600,
+    max_turns: int = 4,
+    max_total_chars: int = 4200,
 ) -> HybridChatExample | None:
-    """Convierte una fila estándar de Hugging Face (`messages` o `conversations`) a `HybridChatExample`."""
+    """Convierte una fila estándar multi-turno de Hugging Face (`messages` o `conversations`) a `HybridChatExample`."""
     msgs = row.get("messages") or row.get("conversations")
     if not isinstance(msgs, list) or len(msgs) < 2:
         return None
 
-    user_text = ""
-    assistant_text = ""
+    turns_raw: list[tuple[str, str]] = []
+    pending_user: str | None = None
+    total_chars = 0
     for msg in msgs:
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role") or msg.get("from") or "").lower()
-        content = str(msg.get("content") or msg.get("value") or "").strip()
+        content = _normalize_thought_tags(str(msg.get("content") or msg.get("value") or "").strip())
         if not content:
             continue
-        if role in ("user", "human") and not user_text:
-            user_text = content
-        elif role in ("assistant", "gpt", "model") and user_text and not assistant_text:
-            assistant_text = content
-            break
+        if role in ("user", "human"):
+            pending_user = content
+        elif role in ("assistant", "gpt", "model") and pending_user is not None:
+            if len(pending_user) > max_prompt_chars or len(content) > max_reply_chars:
+                break
+            has_think = "<think>" in content and "</think>" in content
+            target = content if has_think else format_no_think_target(content)
+            pair_len = len(pending_user) + len(target)
+            if turns_raw and (total_chars + pair_len > max_total_chars):
+                break
+            if pair_len > max_total_chars:
+                break
+            turns_raw.append((pending_user, target))
+            total_chars += pair_len
+            if len(turns_raw) >= max(1, max_turns):
+                break
+            pending_user = None
 
-    if not user_text or not assistant_text:
-        return None
-    if len(user_text) > max_prompt_chars or len(assistant_text) > max_reply_chars:
+    if not turns_raw:
         return None
 
-    lower_u = user_text.lower()
-    is_es = any(tok in lower_u for tok in ("¿", "¡", " qué ", " cómo ", " para ", " explica ", " español"))
+    first_user, first_target = turns_raw[0]
+    joined_users = " ".join(u.lower() for u, _ in turns_raw)
+    is_es = any(tok in joined_users for tok in ("¿", "¡", " qué ", " cómo ", " para ", " explica ", " español"))
     lang: Literal["en", "es"] = "es" if is_es else "en"
-    has_think = "<think>" in assistant_text and "</think>" in assistant_text
-    target = assistant_text if has_think else format_no_think_target(assistant_text)
-    mode: Literal["no_think", "think"] = "think" if has_think else "no_think"
+    any_real_think = any(("<think>" in a and not a.startswith("<think>\n</think>")) for _, a in turns_raw)
+    mode: Literal["no_think", "think"] = "think" if any_real_think else "no_think"
     return HybridChatExample(
         example_id=example_id,
         source=source,
         mode=mode,
         language=lang,
         system_prompt=HYBRID_SYSTEM_PROMPT,
-        user_prompt=user_text,
-        assistant_target=target,
+        user_prompt=first_user,
+        assistant_target=first_target,
+        turns=tuple(turns_raw),
     )
+
+
+def normalize_openthoughts_row(
+    row: dict[str, Any],
+    *,
+    example_id: str,
+    source: str = "open-thoughts/OpenThoughts-114k",
+    max_total_chars: int = 5600,
+) -> HybridChatExample | None:
+    """Normaliza una fila de `open-thoughts/OpenThoughts-114k` (`metadata` o `default`) a `<think>...</think>`."""
+    problem = str(row.get("problem") or "").strip()
+    reasoning = str(row.get("deepseek_reasoning") or "").strip()
+    solution = str(row.get("deepseek_solution") or "").strip()
+    if problem and reasoning and solution:
+        target = f"<think>\n{reasoning}\n</think>\n{solution}"
+        if len(problem) + len(target) > max_total_chars:
+            return None
+        return HybridChatExample(
+            example_id=example_id,
+            source=source,
+            mode="think",
+            language="en",
+            system_prompt=HYBRID_SYSTEM_PROMPT,
+            user_prompt=problem,
+            assistant_target=target,
+            turns=((problem, target),),
+        )
+    return normalize_hf_messages_row(
+        row,
+        example_id=example_id,
+        source=source,
+        max_prompt_chars=1200,
+        max_reply_chars=max_total_chars,
+        max_turns=1,
+        max_total_chars=max_total_chars,
+    )
+
+
+def normalize_aya_spanish_row(
+    row: dict[str, Any],
+    *,
+    example_id: str,
+    source: str = "CohereLabs/aya_dataset",
+    max_prompt_chars: int = 1400,
+    max_reply_chars: int = 1400,
+) -> HybridChatExample | None:
+    """Extrae ejemplos humanos en español real de `CohereLabs/aya_dataset`."""
+    lang_raw = str(row.get("language") or "").strip().lower()
+    if lang_raw not in {"spanish", "es", "spa"}:
+        return None
+    inp = str(row.get("inputs") or "").strip()
+    tgt = str(row.get("targets") or "").strip()
+    if not inp or not tgt or len(inp) > max_prompt_chars or len(tgt) > max_reply_chars:
+        return None
+    formatted = format_no_think_target(tgt)
+    return HybridChatExample(
+        example_id=example_id,
+        source=source,
+        mode="no_think",
+        language="es",
+        system_prompt=HYBRID_SYSTEM_PROMPT,
+        user_prompt=inp,
+        assistant_target=formatted,
+        turns=((inp, formatted),),
+    )
+
+
+def load_hf_openthoughts_examples(
+    dataset_id: str = "open-thoughts/OpenThoughts-114k",
+    *,
+    config_name: str = "metadata",
+    split: str = "train",
+    max_samples: int = 2500,
+    max_rows_scanned: int = 25000,
+    seed: int = 42,
+    shuffle_buffer: int = 2048,
+) -> list[HybridChatExample]:
+    """Carga trazas reales de razonamiento `<think>` destilado en streaming con techo de filas escaneadas."""
+    try:
+        from datasets import load_dataset  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError("Instala `datasets` (`pip install datasets`) para cargar OpenThoughts.") from exc
+
+    ds = load_dataset(dataset_id, config_name, split=split, streaming=True)
+    if shuffle_buffer > 0 and hasattr(ds, "shuffle"):
+        ds = ds.shuffle(seed=seed, buffer_size=shuffle_buffer)
+    out: list[HybridChatExample] = []
+    for idx, row in enumerate(ds):
+        if len(out) >= max_samples or (max_rows_scanned > 0 and idx >= max_rows_scanned):
+            break
+        ex = normalize_openthoughts_row(row, example_id=f"ot_{seed}_{idx:06d}", source=dataset_id)
+        if ex is not None:
+            out.append(ex)
+    return out
+
+
+def load_hf_aya_spanish_examples(
+    dataset_id: str = "CohereLabs/aya_dataset",
+    *,
+    split: str = "train",
+    max_samples: int = 2500,
+    max_rows_scanned: int = 40000,
+    seed: int = 42,
+    shuffle_buffer: int = 2048,
+) -> list[HybridChatExample]:
+    """Carga ejemplos humanos reales en español desde `CohereLabs/aya_dataset` en streaming con techo."""
+    try:
+        from datasets import load_dataset  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError("Instala `datasets` (`pip install datasets`) para cargar Aya ES.") from exc
+
+    ds = load_dataset(dataset_id, split=split, streaming=True)
+    if shuffle_buffer > 0 and hasattr(ds, "shuffle"):
+        ds = ds.shuffle(seed=seed, buffer_size=shuffle_buffer)
+    out: list[HybridChatExample] = []
+    for idx, row in enumerate(ds):
+        if len(out) >= max_samples or (max_rows_scanned > 0 and idx >= max_rows_scanned):
+            break
+        ex = normalize_aya_spanish_row(row, example_id=f"aya_es_{seed}_{idx:06d}", source=dataset_id)
+        if ex is not None:
+            out.append(ex)
+    return out
 
 
 def load_hf_chat_examples(
@@ -511,18 +659,26 @@ def build_hybrid_complete_dataset(
     chat_examples: list[HybridChatExample],
     tir_examples: list[ReasoningTraceExample],
     *,
+    extra_think_examples: list[HybridChatExample] | None = None,
     target_chat_ratio: float = 0.60,
     seed: int = 42,
 ) -> list[HybridChatExample]:
     """
-    Construye la mezcla final balanceada (~60% chat directo `no_think` / ~40% `<think>` + TIR),
-    deduplicada por prompt normalizado y verificada contra fuga de `bench_4domains`.
+    Construye la mezcla final balanceada (~60% chat directo `no_think` / ~40% `<think>` destilado + TIR),
+    conservando diálogos multi-turno, anclas de identidad y 0 fuga de `bench_4domains`.
     """
     rng = random.Random(seed)
     hybrid_tir = convert_tir_to_hybrid_examples(tir_examples)
     serene_and_web = build_serene_grounding_and_web_code_examples()
-    chat_pool = list(chat_examples) + [ex for ex in hybrid_tir if ex.mode == "no_think"]
-    think_pool = list(serene_and_web) + [ex for ex in hybrid_tir if ex.mode != "no_think"]
+    chat_pool = [ex for ex in chat_examples if ex.mode == "no_think"] + [
+        ex for ex in hybrid_tir if ex.mode == "no_think"
+    ]
+    think_pool = (
+        list(serene_and_web)
+        + [ex for ex in chat_examples if ex.mode != "no_think"]
+        + list(extra_think_examples or [])
+        + [ex for ex in hybrid_tir if ex.mode != "no_think"]
+    )
 
     def _dedup(items: list[HybridChatExample]) -> list[HybridChatExample]:
         seen: set[str] = set()

@@ -37,7 +37,11 @@ from scripts.train_phase5_sft_grpo import (
     build_tool_response_loss_mask,
     resolve_device_and_dtype,
     run_sft_loop,
+    select_grpo_verifiable_examples,
+    should_skip_zero_variance_grpo_step,
+    should_stop_grpo_zero_var_streak,
 )
+from trace.eval.bench_4domains import _extract_json_object, grade_answer
 from trace.reasoning.dataset import build_verified_tir_dataset
 from trace.reasoning.hybrid_dataset import (
     HYBRID_SYSTEM_PROMPT,
@@ -46,13 +50,92 @@ from trace.reasoning.hybrid_dataset import (
     build_natural_chat_seed_examples,
     format_hybrid_llama3_prompt,
     format_no_think_target,
+    load_hf_aya_spanish_examples,
     load_hf_chat_examples,
+    load_hf_openthoughts_examples,
+)
+from trace.reasoning.rewards import (
+    compute_degenerate_loop_penalty,
+    compute_grpo_advantages,
+    score_epistemic_decision,
 )
 from trace.reasoning.trainer import (
     enable_bitnet_qat_ste_on_lora,
     gather_token_logprobs,
+    grpo_policy_loss,
     sft_loss_on_completion,
 )
+from trace.tir import TIRToolRegistry
+
+
+def build_multiturn_sft_loss_mask(
+    tokenizer: Any,
+    system_prompt: str,
+    turns: tuple[tuple[str, str], ...],
+    max_seq_len: int,
+    *,
+    stop_id: int,
+) -> tuple[list[int], int, list[int]]:
+    """
+    Codifica una conversación multi-turno LLaMA-3 calculando pérdida en TODOS los turnos de `assistant`
+    y enmascarando a 0 el `system`, cada turno de `user` y cada bloque `<tool_response>...</tool_response>`.
+    """
+    if len(turns) == 1:
+        u0, a0 = turns[0]
+        p_ids = tokenizer.encode(format_hybrid_llama3_prompt(system_prompt, u0), add_special_tokens=False)
+        return build_tool_response_loss_mask(tokenizer, p_ids, a0, max_seq_len, stop_id=stop_id)
+
+    sys_header = (
+        "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+        f"{system_prompt.strip()}<|eot_id|>"
+    )
+    ids: list[int] = list(tokenizer.encode(sys_header, add_special_tokens=False))
+    mask: list[int] = [0] * len(ids)
+    first_prompt_len = 0
+
+    for idx, (user_msg, assistant_target) in enumerate(turns):
+        user_block = (
+            "<|start_header_id|>user<|end_header_id|>\n\n"
+            f"{user_msg.strip()}<|eot_id|>"
+            "<|start_header_id|>assistant<|end_header_id|>\n\n"
+        )
+        u_ids = list(tokenizer.encode(user_block, add_special_tokens=False))
+        ids.extend(u_ids)
+        mask.extend([0] * len(u_ids))
+        if idx == 0:
+            first_prompt_len = len(ids)
+
+        remaining = max_seq_len - len(ids)
+        if remaining <= 0:
+            break
+        # Reutilizar `build_tool_response_loss_mask` sobre los tokens de este turno de asistente
+        a_ids, _, a_mask = build_tool_response_loss_mask(tokenizer, [], assistant_target, remaining, stop_id=stop_id)
+        ids.extend(a_ids)
+        mask.extend(a_mask)
+        if len(ids) >= max_seq_len:
+            break
+
+    ids = ids[:max_seq_len]
+    mask = mask[:max_seq_len]
+    return ids, min(first_prompt_len, len(ids)), mask
+
+
+def score_epistemic_rlvr_completion(
+    completion: str,
+    expected_answer: str,
+    *,
+    confidence: float = 0.7,
+) -> float:
+    """Combina exactitud verificada + recompensa epistémica propia (Brier) + anti-bucle para RLVR."""
+    import re
+
+    ans_matches = re.findall(r"<answer>(.*?)</answer>", completion, flags=re.DOTALL | re.IGNORECASE)
+    extracted = ans_matches[-1].strip() if ans_matches else completion.strip()
+    is_correct = grade_answer(extracted, expected_answer)
+    action = "answer_verified" if is_correct else "answer_wrong"
+    base = score_epistemic_decision(action, is_solvable=True, is_ambiguous=False, confidence=confidence)
+    loop_pen = compute_degenerate_loop_penalty(completion)
+    return round(base - loop_pen, 6)
 
 
 def split_hybrid_train_val(
@@ -158,12 +241,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tulu-samples", type=int, default=4000, help="Muestras de allenai/tulu-3-sft-mixture")
     parser.add_argument("--smoltalk-samples", type=int, default=4000, help="Muestras de HuggingFaceTB/smoltalk")
     parser.add_argument("--code-samples", type=int, default=3000, help="Muestras de m-a-p/Code-Feedback")
+    parser.add_argument(
+        "--openthoughts-samples",
+        type=int,
+        default=2500,
+        help="Muestras de trazas `<think>` destiladas reales (open-thoughts/OpenThoughts-114k)",
+    )
+    parser.add_argument(
+        "--aya-es-samples",
+        type=int,
+        default=2500,
+        help="Muestras humanas en español real (CohereForAI/aya_dataset)",
+    )
     parser.add_argument("--num-math", type=int, default=600)
     parser.add_argument("--num-code", type=int, default=400)
     parser.add_argument("--num-factual", type=int, default=240)
     parser.add_argument("--chat-ratio", type=float, default=0.60, help="Proporción objetivo de chat directo `no_think`")
     parser.add_argument("--max-seq-len", type=int, default=1536)
-    parser.add_argument("--sft-steps", type=int, default=3200)
+    parser.add_argument("--sft-steps", type=int, default=4000)
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--lr", type=float, default=4.0e-4)
     parser.add_argument("--eval-every", type=int, default=200)
@@ -171,6 +266,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dpo-steps", type=int, default=240, help="Pasos DPO sobre UltraFeedback (0 desactiva)")
     parser.add_argument("--dpo-beta", type=float, default=0.1)
     parser.add_argument("--dpo-lr", type=float, default=5e-5)
+    parser.add_argument(
+        "--rlvr-steps",
+        type=int,
+        default=24,
+        help="Etapa 3 opcional: RLVR epistémico selectivo con corte en varianza 0 (0 desactiva)",
+    )
+    parser.add_argument("--rlvr-group-size", type=int, default=4)
+    parser.add_argument("--rlvr-max-new-tokens", type=int, default=160)
+    parser.add_argument("--rlvr-max-zero-var-streak", type=int, default=6)
     parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
@@ -192,6 +296,7 @@ def main(argv: list[str] | None = None) -> None:
         seed=args.seed,
     )
     chat_pool: list[HybridChatExample] = build_natural_chat_seed_examples()
+    extra_think_pool: list[HybridChatExample] = []
     if not args.dry_run:
         if args.tulu_samples > 0:
             chat_pool.extend(load_hf_chat_examples("allenai/tulu-3-sft-mixture", max_samples=args.tulu_samples, seed=args.seed))
@@ -206,8 +311,18 @@ def main(argv: list[str] | None = None) -> None:
             )
         if args.code_samples > 0:
             chat_pool.extend(load_hf_chat_examples("m-a-p/Code-Feedback", max_samples=args.code_samples, seed=args.seed + 2))
+        if args.aya_es_samples > 0:
+            chat_pool.extend(load_hf_aya_spanish_examples(max_samples=args.aya_es_samples, seed=args.seed + 3))
+        if args.openthoughts_samples > 0:
+            extra_think_pool.extend(load_hf_openthoughts_examples(max_samples=args.openthoughts_samples, seed=args.seed + 4))
 
-    examples = build_hybrid_complete_dataset(chat_pool, tir_examples, target_chat_ratio=args.chat_ratio, seed=args.seed)
+    examples = build_hybrid_complete_dataset(
+        chat_pool,
+        tir_examples,
+        extra_think_examples=extra_think_pool,
+        target_chat_ratio=args.chat_ratio,
+        seed=args.seed,
+    )
     train_examples, val_examples = split_hybrid_train_val(examples)
 
     if args.dry_run:
@@ -266,10 +381,8 @@ def main(argv: list[str] | None = None) -> None:
         return torch.amp.autocast("cuda", dtype=dtype, enabled=True) if use_cuda_autocast else nullcontext()
 
     def _compute_ex_loss(ex: HybridChatExample) -> torch.Tensor:
-        chat_prompt = format_hybrid_llama3_prompt(ex.system_prompt, ex.user_prompt)
-        p_ids = tokenizer.encode(chat_prompt, add_special_tokens=False)
-        ids, p_len, mask_list = build_tool_response_loss_mask(
-            tokenizer, p_ids, ex.assistant_target, args.max_seq_len, stop_id=stop_id
+        ids, p_len, mask_list = build_multiturn_sft_loss_mask(
+            tokenizer, ex.system_prompt, ex.effective_turns(), args.max_seq_len, stop_id=stop_id
         )
         x = torch.tensor([ids], dtype=torch.long, device=device)
         lmask = torch.tensor([mask_list], dtype=torch.float32, device=device)
@@ -343,10 +456,113 @@ def main(argv: list[str] | None = None) -> None:
                     flush=True,
                 )
 
+    # 3. Etapa opcional RLVR epistémico selectivo (con corte automático en varianza 0)
+    rlvr_metrics: list[dict[str, float]] = []
+    rlvr_skipped = 0
+    rlvr_stopped_early = False
+    rlvr_verifiable = select_grpo_verifiable_examples(tir_examples)
+    if args.rlvr_steps > 0 and rlvr_verifiable and not sft_res["stopped_early_wall_budget"]:
+        reg_calc = TIRToolRegistry()
+        rlvr_opt = torch.optim.AdamW(trainable_params, lr=args.dpo_lr, weight_decay=0.01)
+        pad_id = int(tokenizer.pad_token_id)
+        zero_streak = 0
+        for step in range(args.rlvr_steps):
+            ex = rlvr_verifiable[step % len(rlvr_verifiable)]
+            clean_prompt = ex.prompt
+            if clean_prompt.startswith("<skill ") and "</skill>" in clean_prompt:
+                clean_prompt = clean_prompt.split("</skill>", 1)[1].lstrip()
+            p_ids = tokenizer.encode(format_hybrid_llama3_prompt(HYBRID_SYSTEM_PROMPT, clean_prompt), add_special_tokens=False)
+            p_tensor = torch.tensor([p_ids], dtype=torch.long, device=device)
+            p_len = len(p_ids)
+            model.eval()
+            if hasattr(model, "gradient_checkpointing_disable"):
+                model.gradient_checkpointing_disable()
+            model.config.use_cache = True
+            with torch.no_grad():
+                gen_out = model.generate(
+                    input_ids=p_tensor.expand(args.rlvr_group_size, -1),
+                    max_new_tokens=args.rlvr_max_new_tokens,
+                    do_sample=True,
+                    temperature=0.7,
+                    top_p=0.9,
+                    use_cache=True,
+                    pad_token_id=pad_id,
+                    eos_token_id=stop_id,
+                )
+            model.config.use_cache = False
+            if hasattr(model, "gradient_checkpointing_enable"):
+                model.gradient_checkpointing_enable()
+
+            gen_seqs = gen_out.detach().cpu().tolist()
+            rewards: list[float] = []
+            for g in range(args.rlvr_group_size):
+                comp = tokenizer.decode(gen_seqs[g][p_len:], skip_special_tokens=True)
+                parsed = _extract_json_object(comp)
+                if parsed and parsed.get("tool") == "calc" and isinstance(parsed.get("args"), dict):
+                    res = reg_calc.dispatch("calc", parsed["args"])
+                    if res.get("ok") and "<answer>" not in comp:
+                        comp = f"{comp}\n<answer>{res['result']}</answer>"
+                rewards.append(score_epistemic_rlvr_completion(comp, ex.answer))
+
+            adv_list = compute_grpo_advantages(rewards)
+            if should_skip_zero_variance_grpo_step(adv_list):
+                rlvr_skipped += 1
+                zero_streak += 1
+                rlvr_metrics.append({"loss": 0.0, "mean_reward": sum(rewards) / len(rewards)})
+                if should_stop_grpo_zero_var_streak(zero_streak, args.rlvr_max_zero_var_streak):
+                    rlvr_stopped_early = True
+                    print(
+                        f"[RLVR EARLY STOP] {zero_streak} pasos consecutivos con varianza 0 "
+                        f"(paso {step + 1}/{args.rlvr_steps}) — cortando para evitar desperdicio de GPU.",
+                        flush=True,
+                    )
+                    break
+                continue
+            zero_streak = 0
+
+            comp_mask = torch.zeros((args.rlvr_group_size, gen_out.shape[1] - 1), dtype=torch.float32, device=device)
+            for g in range(args.rlvr_group_size):
+                end_pos = min(len(gen_seqs[g]) - 1, gen_out.shape[1] - 1)
+                for idx in range(p_len, min(len(gen_seqs[g]), gen_out.shape[1])):
+                    if gen_seqs[g][idx] in (stop_id, pad_id):
+                        end_pos = idx
+                        break
+                if end_pos > p_len - 1:
+                    comp_mask[g, max(0, p_len - 1) : end_pos] = 1.0
+            adv_t = torch.tensor(adv_list, dtype=torch.float32, device=device)
+
+            with torch.no_grad(), _autocast_ctx():
+                log_old = gather_token_logprobs(model(input_ids=gen_out).logits, gen_out)
+                with model.disable_adapter():
+                    log_ref = gather_token_logprobs(model(input_ids=gen_out).logits, gen_out)
+
+            model.train()
+            rlvr_opt.zero_grad()
+            with _autocast_ctx():
+                log_new = gather_token_logprobs(model(input_ids=gen_out).logits, gen_out)
+                loss, m = grpo_policy_loss(log_new, log_old, log_ref, adv_t, comp_mask, kl_beta=0.04)
+            if not math.isfinite(m["loss"]):
+                print(f"[RLVR ABORT] Pérdida no finita en paso {step + 1}; conservando pesos previos.", flush=True)
+                break
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+            rlvr_opt.step()
+            rlvr_opt.zero_grad()
+            m["mean_reward"] = sum(rewards) / len(rewards)
+            rlvr_metrics.append(m)
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     model = model.merge_and_unload()
     model.save_pretrained(str(out_dir))
+    if not getattr(tokenizer, "chat_template", None):
+        tokenizer.chat_template = (
+            "{% for message in messages %}"
+            "<|start_header_id|>{{ message['role'] }}<|end_header_id|>\n\n"
+            "{{ message['content'] | trim }}<|eot_id|>"
+            "{% endfor %}"
+            "{% if add_generation_prompt %}<|start_header_id|>assistant<|end_header_id|>\n\n{% endif %}"
+        )
     tokenizer.save_pretrained(str(out_dir))
 
     print(
@@ -359,6 +575,10 @@ def main(argv: list[str] | None = None) -> None:
                 "sft_stopped_early_val": bool(sft_res["stopped_early_val"]),
                 "dpo_steps_completed": len(dpo_metrics),
                 "dpo_last_metrics": dpo_metrics[-1] if dpo_metrics else {},
+                "rlvr_steps_completed": len(rlvr_metrics),
+                "rlvr_skipped_zero_var": rlvr_skipped,
+                "rlvr_stopped_early_zero_var": rlvr_stopped_early,
+                "rlvr_last_metrics": rlvr_metrics[-1] if rlvr_metrics else {},
                 "saved_dir": str(out_dir),
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
             },
