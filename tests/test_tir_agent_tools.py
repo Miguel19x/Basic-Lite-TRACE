@@ -258,3 +258,11 @@ def test_tir_registry_dispatches_edit_file_grep_search(tmp_path: Path):
         "ok": True,
         "matches": [{"path": "code.py", "line": 1, "text": "val = 99"}],
     }
+
+
+def test_dispatch_calc_returns_error_dict_on_syntax_error() -> None:
+    reg = TIRToolRegistry()
+    res = reg.dispatch("calc", {"expr": "(18 * 27) + (34 * 15) + (12 * 41"})
+    assert res["ok"] is False
+    assert res["blocked"] is False
+    assert "error" in res and res["error"]

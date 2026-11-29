@@ -173,5 +173,15 @@ class TIRToolRegistry:
                 argv = args.get("argv", [])
                 return {"ok": True, **self.sandbox.run_command(argv)}
             return {"ok": False, "error": f"Herramienta desconocida: {tool_name!r}"}
-        except (SandboxViolationError, ValueError, FileNotFoundError, NotADirectoryError, ZeroDivisionError) as exc:
+        except (
+            SandboxViolationError,
+            ValueError,
+            TypeError,
+            SyntaxError,
+            OverflowError,
+            RecursionError,
+            FileNotFoundError,
+            NotADirectoryError,
+            ZeroDivisionError,
+        ) as exc:
             return {"ok": False, "error": str(exc), "blocked": isinstance(exc, SandboxViolationError)}
