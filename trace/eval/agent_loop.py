@@ -61,6 +61,7 @@ class AgentLoopResult:
     token_correctness: list[int] = field(default_factory=list)
     selected_skill: str | None = None
     effective_prompt: str = ""
+    uncertainty_escalated: bool = False
 
 
 def _truncate_middle(text: str, limit: int) -> str:
@@ -209,6 +210,7 @@ def run_agent_loop(
     max_tool_output_chars: int = 800,
     json_constrained: bool = False,
     skill_router: SkillRouter | None = None,
+    uncertainty_threshold: float | None = None,
 ) -> AgentLoopResult:
     """
     Ejecuta un bucle agéntico multi-turno con budget forcing y compactación de salidas.
@@ -246,6 +248,7 @@ def run_agent_loop(
     last_response_confidence: float | None = None
     token_confs: list[float] = []
     token_corrs: list[int] = []
+    uncertainty_escalated = False
 
     for turn in range(1, max_turns + 1):
         turns_used = turn
@@ -277,17 +280,45 @@ def run_agent_loop(
             turn_text = f"{turn_text}{cont_gen.text}"
 
         parsed_call = _extract_tool_call_json(turn_text)
-        if parsed_call is None:
+        no_real_tool = parsed_call is None
+        if not no_real_tool:
+            tool_name = str(parsed_call.get("tool", "none"))
+            tool_args = parsed_call.get("args", {})
+            if tool_name == "none" or not isinstance(tool_args, dict):
+                no_real_tool = True
+
+        if no_real_tool:
+            should_escalate = (
+                uncertainty_threshold is not None
+                and not uncertainty_escalated
+                and turn == 1
+                and not tool_trace
+                and turn < max_turns
+                and last_response_confidence is not None
+                and float(last_response_confidence) < float(uncertainty_threshold)
+            )
+            if should_escalate:
+                uncertainty_escalated = True
+                if turn + 2 <= max_turns:
+                    cue = (
+                        "[Self-check: confidence was low. Calmly verify using a tool if needed, "
+                        "ask one brief clarifying question if underspecified, or confirm your answer concisely.]"
+                    )
+                else:
+                    cue = (
+                        "[Self-check: confidence was low. Calmly review your previous answer without calling tools: "
+                        "ask one brief clarifying question if underspecified, or confirm/correct your answer concisely.]"
+                    )
+                transcript = f"{transcript}\n{turn_text}\n{cue}"
+                final_text = turn_text
+                continue
             final_text = turn_text
             transcript = f"{transcript}\n{turn_text}"
             break
 
+        assert parsed_call is not None
         tool_name = str(parsed_call.get("tool", "none"))
         tool_args = parsed_call.get("args", {})
-        if tool_name == "none" or not isinstance(tool_args, dict):
-            final_text = turn_text
-            transcript = f"{transcript}\n{turn_text}"
-            break
 
         truncated = truncate_at_tool_call_stop(turn_text)
         raw_result = registry.dispatch(tool_name, tool_args)
@@ -316,4 +347,5 @@ def run_agent_loop(
         token_correctness=token_corrs,
         selected_skill=selected_skill,
         effective_prompt=effective_prompt,
+        uncertainty_escalated=uncertainty_escalated,
     )

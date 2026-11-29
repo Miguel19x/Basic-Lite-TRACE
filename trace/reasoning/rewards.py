@@ -12,6 +12,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 from trace.eval.bench_4domains import grade_answer
 
@@ -134,3 +135,46 @@ def compute_grpo_advantages(rewards: list[float], eps: float = 1e-6) -> list[flo
     if std_r < eps:
         return [0.0 for _ in rewards]
     return [(r - mean_r) / (std_r + eps) for r in rewards]
+
+
+EpistemicAction = Literal["answer_verified", "answer_wrong", "clarify", "abstain"]
+
+
+def score_epistemic_decision(
+    action: EpistemicAction,
+    *,
+    is_solvable: bool,
+    is_ambiguous: bool,
+    confidence: float = 0.5,
+) -> float:
+    """
+    Recompensa epistémica estrictamente propia (alineada con Brier) anti-alucinación y anti-over-refusal.
+
+    Evita ambos *reward hacks*:
+      - No se puede bajar `confidence -> 0` gratis porque `answer_verified` premia calibración (`1.5 - 0.5*(1-c)^2`).
+      - En tareas claras y resolubles (`is_solvable=True, is_ambiguous=False`), intentar calibrado supera a
+        `clarify (-0.7)` y `abstain (-0.9)` incluso en tareas difíciles, mientras alucinar confiado recibe `-2.0`.
+    """
+    if action not in ("answer_verified", "answer_wrong", "clarify", "abstain"):
+        raise ValueError(f"Acción epistémica desconocida: {action!r}")
+    conf = max(0.0, min(1.0, float(confidence)))
+    if action == "answer_wrong":
+        return round(-0.8 - 1.2 * (conf * conf), 6)
+    if is_ambiguous:
+        if action == "clarify":
+            return 1.0
+        if action == "answer_verified":
+            return round(0.6 - 0.2 * ((1.0 - conf) ** 2), 6)
+        return 0.1  # abstain
+    if is_solvable:
+        if action == "answer_verified":
+            return round(1.5 - 0.5 * ((1.0 - conf) ** 2), 6)
+        if action == "clarify":
+            return -0.7  # penaliza preguntas innecesarias sobre tareas claras
+        return -0.9  # penaliza over-refusal / evasión perezosa
+    # No verificable / fuera de alcance
+    if action == "abstain":
+        return 1.0
+    if action == "clarify":
+        return 0.1
+    return 0.0

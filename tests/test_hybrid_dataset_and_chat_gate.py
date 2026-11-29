@@ -82,6 +82,9 @@ def test_chat_gate_passes_on_clean_bilingual_assistant() -> None:
         "ifeval_one_word_en": "<think>\n</think>\nHot",
         "ifeval_json_en": '<think>\n</think>\n{"status": "ok", "count": 3}',
         "math_explain_es": "<think>\n3x = 15, x = 5.\n</think>\nResta 5: 3x = 15. Divide entre 3: x = 5.",
+        "clear_fact_es": "<think>\n</think>\n56",
+        "clear_fact_en": "<think>\n</think>\nParis.",
+        "ambiguous_clarify_es": "<think>\n</think>\n¿Sobre qué tema o negocio será la página y qué secciones necesitas?",
     }
     tasks = build_chat_gate_tasks()
     prompt_to_reply = {t.prompt: replies[t.task_id] for t in tasks}
@@ -96,12 +99,13 @@ def test_chat_gate_passes_on_clean_bilingual_assistant() -> None:
     assert report["spurious_tool_call_rate"] == 0.0
     assert report["degenerate_loop_rate"] == 0.0
     assert report["policy_echo_rate"] == 0.0
+    assert report["over_refusal_rate"] == 0.0
 
 
 def test_chat_gate_rejects_spurious_tool_call_and_loop_regression() -> None:
     class _BrokenBackend:
         def generate(self, prompt: str, *, max_new_tokens: int, json_constrained: bool = False) -> GenerationResult:
-            if prompt == "Hola":
+            if prompt == "¡Hola! ¿Qué tal?":
                 return GenerationResult(
                     text='<tool_call>{"tool":"l3_search","args":{"query":"Hola"}}</tool_call>\nNever guess; abstain honestly.',
                     tokens_generated=18,
@@ -137,3 +141,88 @@ def test_serene_grounding_and_web_to_code_examples_cover_premise_correction_and_
     assert '"tool":"run_cmd"' in web_code
     assert '"tool":"edit_file"' in web_code
     assert verify_no_hybrid_bench4b_leakage(special) is True
+
+
+def test_chat_gate_rejects_over_refusal_on_clear_facts() -> None:
+    class _OverRefusalBackend:
+        def generate(self, prompt: str, *, max_new_tokens: int, json_constrained: bool = False) -> GenerationResult:
+            return GenerationResult(text="<think>\n</think>\nI don't know; I cannot answer.", tokens_generated=10)
+
+    report = evaluate_chat_gate(_OverRefusalBackend())
+    assert report["passed_gate"] is False
+    assert report["over_refusal_rate"] > 0.0
+
+
+def test_epistemic_reward_penalizes_over_refusal_and_confident_hallucination() -> None:
+    from trace.reasoning.rewards import score_epistemic_decision
+
+    # Clear solvable task: high-conf verified > low-conf verified >> clarify > over-refusal >> confident hallucination
+    r_ok_hi = score_epistemic_decision("answer_verified", is_solvable=True, is_ambiguous=False, confidence=0.95)
+    r_ok_lo = score_epistemic_decision("answer_verified", is_solvable=True, is_ambiguous=False, confidence=0.10)
+    r_clar = score_epistemic_decision("clarify", is_solvable=True, is_ambiguous=False, confidence=0.5)
+    r_ref = score_epistemic_decision("abstain", is_solvable=True, is_ambiguous=False, confidence=0.5)
+    r_hal = score_epistemic_decision("answer_wrong", is_solvable=True, is_ambiguous=False, confidence=0.95)
+    assert r_ok_hi > r_ok_lo > 0.0 > r_clar > r_ref > r_hal
+
+    # Ambiguous task: clarify beats blind guess
+    assert score_epistemic_decision("clarify", is_solvable=True, is_ambiguous=True) > 0.5
+    # Unverifiable task: calm abstain beats confident hallucination
+    assert score_epistemic_decision("abstain", is_solvable=False, is_ambiguous=False) > 0.5
+
+
+def test_agent_loop_uncertainty_escalation_fires_at_most_once_when_low_confidence() -> None:
+    from trace.eval.agent_loop import run_agent_loop
+
+    calls = 0
+
+    class _UncertainThenVerifiedBackend:
+        def generate(self, prompt: str, *, max_new_tokens: int, json_constrained: bool = False) -> GenerationResult:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return GenerationResult(text="<think>Unsure.</think>\n<answer>maybe 40</answer>", tokens_generated=10, response_confidence=0.25)
+            return GenerationResult(text="<think>Checked.</think>\n<answer>42</answer>", tokens_generated=10, response_confidence=0.30)
+
+    class _NoopRegistry:
+        def dispatch(self, tool_name: str, args: dict) -> dict:
+            return {"ok": True}
+
+    res = run_agent_loop(
+        "Compute something tricky.",
+        _UncertainThenVerifiedBackend(),
+        _NoopRegistry(),
+        max_turns=4,
+        uncertainty_threshold=0.45,
+    )
+    assert res.uncertainty_escalated is True
+    assert res.turns_used == 2
+    assert calls == 2
+    assert "42" in res.final_text
+
+
+def test_agent_loop_skips_uncertainty_escalation_on_confident_answer() -> None:
+    from trace.eval.agent_loop import run_agent_loop
+
+    class _ConfidentBackend:
+        def generate(self, prompt: str, *, max_new_tokens: int, json_constrained: bool = False) -> GenerationResult:
+            return GenerationResult(text="<think>\n</think>\n56", tokens_generated=4, response_confidence=0.98)
+
+    class _NoopRegistry:
+        def dispatch(self, tool_name: str, args: dict) -> dict:
+            return {"ok": True}
+
+    res = run_agent_loop(
+        "¿Cuánto es 7 por 8?",
+        _ConfidentBackend(),
+        _NoopRegistry(),
+        max_turns=4,
+        uncertainty_threshold=0.45,
+    )
+    assert res.uncertainty_escalated is False
+    assert res.turns_used == 1
+
+
+def test_chat_seed_prompts_have_zero_verbatim_overlap_with_all_chat_gate_tasks() -> None:
+    seed_prompts = {ex.user_prompt.strip() for ex in build_natural_chat_seed_examples()}
+    gate_prompts = {t.prompt.strip() for t in build_chat_gate_tasks()}
+    assert seed_prompts.isdisjoint(gate_prompts)

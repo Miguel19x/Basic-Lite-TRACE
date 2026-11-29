@@ -130,6 +130,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Prompt de sistema: 'phase5' (v1-v3) o 'hybrid' (Fase 5.5 con <think> ON/OFF)",
     )
     parser.add_argument(
+        "--uncertainty-threshold",
+        type=float,
+        default=0.0,
+        help="Umbral opcional de auto-verificación única si la confianza del Turno 1 cae debajo (0.0 desactiva; ej. 0.45)",
+    )
+    parser.add_argument(
         "--rep-penalty",
         type=float,
         default=1.0,
@@ -209,6 +215,7 @@ def run_single_prompt(
     show_think: bool = False,
     show_tools: bool = False,
     stream: bool = False,
+    uncertainty_threshold: float | None = None,
 ) -> str:
     """Ejecuta una consulta completa en `run_agent_loop` y devuelve el texto formateado."""
     active_backend = _StreamingBackendProxy(backend, stream=stream) if stream else backend
@@ -221,6 +228,7 @@ def run_single_prompt(
         reserve_answer_tokens=min(64, max(24, max_new_tokens // 3)),
         json_constrained=False,
         skill_router=skill_router,
+        uncertainty_threshold=uncertainty_threshold,
     )
     return format_agent_reply(res, show_think=show_think, show_tools=show_tools)
 
@@ -239,6 +247,9 @@ def main(argv: list[str] | None = None) -> None:
         detect_loops=True,
         system_prompt=sys_prompt,
     )
+    if not (0.0 <= float(args.uncertainty_threshold) <= 1.0):
+        raise ValueError("--uncertainty-threshold debe estar en [0.0, 1.0]")
+    unc_thr = float(args.uncertainty_threshold) if args.uncertainty_threshold > 0.0 else None
     try:
         if args.prompt.strip():
             out = run_single_prompt(
@@ -251,6 +262,7 @@ def main(argv: list[str] | None = None) -> None:
                 show_think=args.show_think,
                 show_tools=args.show_tools,
                 stream=bool(args.stream),
+                uncertainty_threshold=unc_thr,
             )
             if not args.stream or args.show_tools or args.show_think:
                 print(out)
@@ -291,6 +303,7 @@ def main(argv: list[str] | None = None) -> None:
                 reserve_answer_tokens=min(64, max(24, args.max_new_tokens // 3)),
                 json_constrained=False,
                 skill_router=skill_router,
+                uncertainty_threshold=unc_thr,
             )
             out = format_agent_reply(loop_res, show_think=args.show_think, show_tools=args.show_tools)
             clean_reply = extract_answer_text(loop_res.final_text) or loop_res.final_text.strip()

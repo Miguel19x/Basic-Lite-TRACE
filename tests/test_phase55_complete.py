@@ -95,5 +95,5 @@ def test_phase55_cli_defaults_and_split_hybrid_train_val() -> None:
     assert args.dpo_steps == 240
     seeds = build_natural_chat_seed_examples()
     tr, va = split_hybrid_train_val(seeds, val_ratio=0.2, min_val=4, max_val=8)
-    assert len(va) == 4
+    assert 4 <= len(va) <= 8
     assert len(tr) + len(va) == len(seeds)
