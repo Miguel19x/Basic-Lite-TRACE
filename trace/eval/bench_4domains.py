@@ -1460,9 +1460,13 @@ def _run_single_task(
                     max_turns=4,
                     max_new_tokens_per_turn=max(64, max_new_tokens),
                     reserve_answer_tokens=min(64, max(24, max_new_tokens // 3)),
+                    json_constrained=False,
                 )
                 final_gen = GenerationResult(
                     text=loop_res.final_text,
+                    token_confidences=list(loop_res.token_confidences),
+                    token_correctness=list(loop_res.token_correctness),
+                    response_confidence=loop_res.response_confidence,
                     tokens_generated=loop_res.tokens_used,
                 )
                 gen_transcript = (
@@ -1472,12 +1476,18 @@ def _run_single_task(
                 )
                 tokens_used = loop_res.tokens_used
                 think_tokens = count_think_tokens(gen_transcript)
-                valid_json_calls = len(loop_res.tool_trace)
+                tool_call_blocks = re.findall(
+                    r"<tool_call>(.*?)</tool_call>",
+                    gen_transcript,
+                    flags=re.DOTALL | re.IGNORECASE,
+                )
+                parsed_valid = sum(1 for blk in tool_call_blocks if _extract_json_object(blk) is not None)
+                valid_json_calls = max(len(loop_res.tool_trace), parsed_valid)
                 tool_call_tags = len(re.findall(r"<tool_call>", gen_transcript, re.IGNORECASE))
                 total_json_calls = max(valid_json_calls, tool_call_tags)
                 tool_result = loop_res.tool_trace[-1].result if loop_res.tool_trace else None
-                token_confs = []
-                token_corrs = []
+                token_confs = list(loop_res.token_confidences)
+                token_corrs = list(loop_res.token_correctness)
             else:
                 # Presupuesto simétrico legacy (Fase 4B): máscara JSON PDA desde el token 0
                 tool_budget = max(16, max_new_tokens // 2)

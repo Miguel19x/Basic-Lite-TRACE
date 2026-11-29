@@ -362,3 +362,130 @@ def test_agent_loop_stops_early_on_none_tool() -> None:
     assert res.tool_trace == []
     assert "<answer>DELTA-7492</answer>" in res.final_text
     assert res.budget_forced_count == 0
+
+
+def test_agent_loop_propagates_final_response_confidence() -> None:
+    backend = _ScriptedBackend([
+        GenerationResult(
+            text='<think>Need calc.</think>\n<tool_call>{"tool":"calc","args":{"expr":"6*7"}}</tool_call>',
+            tokens_generated=12,
+            response_confidence=0.61,
+            token_confidences=[0.6, 0.62],
+            token_correctness=[1, 1],
+        ),
+        GenerationResult(
+            text="<think>Done.</think>\n<answer>42</answer>",
+            tokens_generated=8,
+            response_confidence=0.93,
+            token_confidences=[0.91, 0.95],
+            token_correctness=[1, 1],
+        ),
+    ])
+    registry = _ScriptedRegistry({"calc": lambda _args: {"ok": True, "result": 42}})
+
+    res = run_agent_loop("Compute 6*7.", backend, registry, max_turns=4)
+    assert res.response_confidence == pytest.approx(0.93)
+    assert res.token_confidences == [0.6, 0.62, 0.91, 0.95]
+    assert res.token_correctness == [1, 1, 1, 1]
+
+
+def test_evaluate_4domains_agent_loop_preserves_response_confidence() -> None:
+    from trace.eval.bench_4domains import BenchmarkTask, evaluate_4domains
+
+    task = BenchmarkTask(
+        task_id="t_conf_1",
+        domain="math_logic",
+        subtask="arith",
+        language="en",
+        prompt="Compute 6*7.",
+        expected_answer="42",
+        hint_tool="calc",
+        hint_args={"expr": "6*7"},
+    )
+    backend = _ScriptedBackend([
+        GenerationResult(
+            text='<think>Use calc.</think>\n<tool_call>{"tool":"calc","args":{"expr":"6*7"}}</tool_call>',
+            tokens_generated=10,
+            response_confidence=0.72,
+        ),
+        GenerationResult(
+            text="<think>Answer is 42.</think>\n<answer>42</answer>",
+            tokens_generated=8,
+            response_confidence=0.96,
+        ),
+    ])
+
+    report = evaluate_4domains(
+        backend,
+        conditions=("C3",),
+        tasks=[task],
+        max_new_tokens=64,
+        tir_protocol="agent_loop",
+    )
+    c3 = report["conditions"]["C3"]
+    assert c3["overall_em"] == pytest.approx(1.0)
+    assert c3["per_task"][0]["response_confidence"] == pytest.approx(0.96)
+    assert c3["response_brier"] == pytest.approx((0.96 - 1.0) ** 2)
+
+
+def test_native_backend_init_json_grammar_enforces_tool_enum() -> None:
+    from scripts.run_bench_4b import NativeTraceLMBackend
+
+    lib = _load_grammar_lib()
+    dummy = object.__new__(NativeTraceLMBackend)
+    dummy.tok = lib
+    dummy.gram_buf = ctypes.create_string_buffer(int(lib.trace_json_grammar_sizeof()))
+    dummy.allowed_tools = ("calc", "run_cmd", "read_file", "none")
+
+    dummy._init_json_grammar()
+
+    allowed_payload = b'{"tool":"calc","args":{"expr":"2+2"}}'
+    assert int(lib.trace_json_grammar_advance_bytes(dummy.gram_buf, allowed_payload, len(allowed_payload))) == 1
+    assert int(lib.trace_json_grammar_is_done(dummy.gram_buf)) == 1
+
+    dummy._init_json_grammar()
+    invented_payload = b'{"tool":"cube_sum","args":{}}'
+    assert int(lib.trace_json_grammar_advance_bytes(dummy.gram_buf, invented_payload, len(invented_payload))) == 0
+
+
+def test_native_backend_default_allowed_tools_uses_canonical_l3_search() -> None:
+    from scripts.run_bench_4b import DEFAULT_ALLOWED_TOOLS
+
+    assert "l3_search" in DEFAULT_ALLOWED_TOOLS
+    assert "search_l3" not in DEFAULT_ALLOWED_TOOLS
+    assert "none" in DEFAULT_ALLOWED_TOOLS
+
+
+def test_evaluate_4domains_agent_loop_counts_none_tool_as_valid_json() -> None:
+    from trace.eval.bench_4domains import BenchmarkTask, evaluate_4domains
+
+    task = BenchmarkTask(
+        task_id="t_none_json",
+        domain="long_docs",
+        subtask="needle",
+        language="es",
+        prompt="Encuentra DELTA-7492.",
+        expected_answer="DELTA-7492",
+    )
+    backend = _ScriptedBackend([
+        GenerationResult(
+            text=(
+                '<think>Direct context answer.</think>\n'
+                '<tool_call>{"tool":"none","args":{}}</tool_call>\n'
+                "<answer>DELTA-7492</answer>"
+            ),
+            tokens_generated=16,
+            response_confidence=0.91,
+        ),
+    ])
+
+    report = evaluate_4domains(
+        backend,
+        conditions=("C3",),
+        tasks=[task],
+        max_new_tokens=64,
+        tir_protocol="agent_loop",
+    )
+    c3 = report["conditions"]["C3"]
+    assert c3["valid_json_tool_calls"] == 1
+    assert c3["total_json_tool_calls"] == 1

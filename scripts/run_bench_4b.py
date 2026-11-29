@@ -39,12 +39,29 @@ from trace.eval.bench_4domains import (
 from trace.reasoning.dataset import DEFAULT_SYSTEM_PROMPT
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ALLOWED_TOOLS: tuple[str, ...] = (
+    "calc",
+    "run_cmd",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "grep_search",
+    "list_dir",
+    "l3_search",
+    "none",
+)
 
 
 class NativeTraceLMBackend:
     """Backend nativo C sobre libtrace_lm.so + libtrace_tokenizer.so con máscara JSON opcional."""
 
-    def __init__(self, model_path: str, tokenizer_path: str, max_ctx: int = 1024):
+    def __init__(
+        self,
+        model_path: str,
+        tokenizer_path: str,
+        max_ctx: int = 1024,
+        allowed_tools: tuple[str, ...] | None = None,
+    ):
         lm_so = REPO_ROOT / "libtrace_lm.so"
         tok_so = REPO_ROOT / "libtrace_tokenizer.so"
         if not lm_so.exists() or not tok_so.exists():
@@ -73,6 +90,9 @@ class NativeTraceLMBackend:
             raise RuntimeError(f"Error cargando tokenizador C ({rc}): {tokenizer_path}")
 
         self.gram_buf = ctypes.create_string_buffer(int(self.tok.trace_json_grammar_sizeof()))
+        self.allowed_tools: tuple[str, ...] = (
+            tuple(allowed_tools) if allowed_tools is not None else DEFAULT_ALLOWED_TOOLS
+        )
         self.logits = np.empty(self.vocab_size, dtype=np.float32)
 
     def _bind_symbols(self) -> None:
@@ -137,6 +157,12 @@ class NativeTraceLMBackend:
 
         tok.trace_json_grammar_sizeof.restype = ctypes.c_size_t
         tok.trace_json_grammar_init.argtypes = [ctypes.c_void_p]
+        tok.trace_json_grammar_set_tool_enum.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.c_int,
+        ]
+        tok.trace_json_grammar_set_tool_enum.restype = ctypes.c_int
         tok.trace_json_grammar_is_done.argtypes = [ctypes.c_void_p]
         tok.trace_json_grammar_is_done.restype = ctypes.c_int
         tok.trace_json_grammar_accept_token.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32]
@@ -161,6 +187,14 @@ class NativeTraceLMBackend:
         if getattr(self, "c_model", None):
             self.lm.trace_lm_free(self.c_model)
             self.c_model = None
+
+    def _init_json_grammar(self) -> None:
+        self.tok.trace_json_grammar_init(self.gram_buf)
+        tools = getattr(self, "allowed_tools", ())
+        if tools:
+            encoded = [t.encode("utf-8") for t in tools]
+            arr = (ctypes.c_char_p * len(encoded))(*encoded)
+            self.tok.trace_json_grammar_set_tool_enum(self.gram_buf, arr, len(encoded))
 
     def _encode_chat(self, prompt: str) -> list[int]:
         out_arr = (ctypes.c_int32 * (self.max_ctx - 64))()
@@ -234,7 +268,7 @@ class NativeTraceLMBackend:
                 raise RuntimeError(f"trace_lm_forward falló en prefill (end={end}, rc={rc})")
 
         if json_constrained:
-            self.tok.trace_json_grammar_init(self.gram_buf)
+            self._init_json_grammar()
 
         seq = list(prompt_ids)
         gen_ids: list[int] = []
@@ -244,21 +278,27 @@ class NativeTraceLMBackend:
         # Modo adaptativo para C3: si el modelo inicia con '<think>', permitir razonamiento
         # libre hasta emitir '<tool_call>' y activar entonces la máscara JSON PDA en C.
         grammar_active = False
+        grammar_triggered_by_tag = False
 
         for step in range(max_new_tokens):
             if json_constrained:
                 if grammar_active:
                     if int(self.tok.trace_json_grammar_is_done(self.gram_buf)):
-                        break
-                    allowed = int(self.tok.trace_json_grammar_mask_logits(self.gram_buf, self.tok_buf, logits_ptr))
-                    if allowed <= 0:
-                        break
+                        if grammar_triggered_by_tag:
+                            grammar_active = False
+                        else:
+                            break
+                    if grammar_active:
+                        allowed = int(self.tok.trace_json_grammar_mask_logits(self.gram_buf, self.tok_buf, logits_ptr))
+                        if allowed <= 0:
+                            break
                 elif step == 0:
                     # Si el argmax natural no empieza por '<', activar máscara JSON estricta desde token 0
                     raw_top = int(self.lm.trace_lm_sample_greedy(logits_ptr, self.vocab_size))
                     raw_piece = self._decode([raw_top]) if raw_top >= 0 else ""
                     if not raw_piece.lstrip().startswith("<"):
                         grammar_active = True
+                        grammar_triggered_by_tag = False
                         allowed = int(self.tok.trace_json_grammar_mask_logits(self.gram_buf, self.tok_buf, logits_ptr))
                         if allowed <= 0:
                             break
@@ -276,12 +316,16 @@ class NativeTraceLMBackend:
                     if int(self.tok.trace_json_grammar_accept_token(self.gram_buf, self.tok_buf, next_id)) == 0:
                         break
                     if int(self.tok.trace_json_grammar_is_done(self.gram_buf)):
-                        break
+                        if grammar_triggered_by_tag:
+                            grammar_active = False
+                        else:
+                            break
                 else:
                     partial = self._decode(gen_ids)
                     if partial.rstrip().endswith("<tool_call>"):
-                        self.tok.trace_json_grammar_init(self.gram_buf)
+                        self._init_json_grammar()
                         grammar_active = True
+                        grammar_triggered_by_tag = True
 
             if len(seq) >= self.max_ctx:
                 break

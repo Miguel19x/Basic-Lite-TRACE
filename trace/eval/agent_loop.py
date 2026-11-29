@@ -55,6 +55,9 @@ class AgentLoopResult:
     budget_forced_count: int = 0
     tokens_used: int = 0
     transcript: str = ""
+    response_confidence: float | None = None
+    token_confidences: list[float] = field(default_factory=list)
+    token_correctness: list[int] = field(default_factory=list)
 
 
 def _truncate_middle(text: str, limit: int) -> str:
@@ -201,6 +204,7 @@ def run_agent_loop(
     max_new_tokens_per_turn: int = 256,
     reserve_answer_tokens: int = 64,
     max_tool_output_chars: int = 800,
+    json_constrained: bool = False,
 ) -> AgentLoopResult:
     """
     Ejecuta un bucle agéntico multi-turno con budget forcing y compactación de salidas.
@@ -230,11 +234,17 @@ def run_agent_loop(
     tokens_used = 0
     turns_used = 0
     final_text = ""
+    last_response_confidence: float | None = None
+    token_confs: list[float] = []
+    token_corrs: list[int] = []
 
     for turn in range(1, max_turns + 1):
         turns_used = turn
-        gen = backend.generate(transcript, max_new_tokens=gen_budget, json_constrained=False)
+        gen = backend.generate(transcript, max_new_tokens=gen_budget, json_constrained=json_constrained)
         tokens_used += gen.tokens_generated
+        last_response_confidence = gen.response_confidence
+        token_confs.extend(gen.token_confidences)
+        token_corrs.extend(gen.token_correctness)
 
         turn_text, forced = apply_budget_forcing(
             gen.text,
@@ -252,6 +262,9 @@ def run_agent_loop(
                 json_constrained=False,
             )
             tokens_used += cont_gen.tokens_generated
+            last_response_confidence = cont_gen.response_confidence
+            token_confs.extend(cont_gen.token_confidences)
+            token_corrs.extend(cont_gen.token_correctness)
             turn_text = f"{turn_text}{cont_gen.text}"
 
         parsed_call = _extract_tool_call_json(turn_text)
@@ -289,4 +302,7 @@ def run_agent_loop(
         budget_forced_count=budget_forced_count,
         tokens_used=tokens_used,
         transcript=transcript,
+        response_confidence=last_response_confidence,
+        token_confidences=token_confs,
+        token_correctness=token_corrs,
     )

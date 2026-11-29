@@ -629,6 +629,62 @@ def _build_web_search_examples(count: int = 4) -> list[ReasoningTraceExample]:
     return out
 
 
+def _build_docs_needle_examples(rng: random.Random, count: int) -> list[ReasoningTraceExample]:
+    """Trazas bilingües de extracción directa en documentos largos (sin herramientas: tool='none')."""
+    prefixes = ("ATLAS", "COBALT", "KESTREL", "NIMBUS", "QUARTZ", "SOLAR", "TITAN", "ZEPHYR")
+    out: list[ReasoningTraceExample] = []
+    for i in range(max(2, count)):
+        lang = "en" if (i % 2 == 0) else "es"
+        prefix = prefixes[i % len(prefixes)]
+        code = f"{prefix}-{1000 + rng.randint(100, 8999)}"
+        sector = rng.choice(("North", "West", "Core", "Edge")) if lang == "en" else rng.choice(("Norte", "Oeste", "Núcleo", "Borde"))
+        temp_c = rng.randint(18, 42)
+        batch_id = rng.randint(10, 99)
+        if lang == "en":
+            prompt = (
+                f"Operations Log #{batch_id} ({sector} Wing):\n"
+                f"Paragraph 1: Routine power calibration ran at {temp_c} C with zero breaker trips.\n"
+                "Paragraph 2: Optical trunk sensors reported nominal attenuation across links A1 through A8.\n"
+                f"Paragraph 3: The verified failover authorization code for this window is {code}.\n"
+                "Paragraph 4: Backup fans stayed in standby mode during the entire inspection.\n"
+                "Question: What is the exact failover authorization code recorded in the log? Reply with only the code."
+            )
+            t1 = (
+                f"The exact failover code `{code}` is directly present in Paragraph 3 of the provided document. "
+                "No external tool or shell command is needed; return `tool: \"none\"` and extract it verbatim."
+            )
+        else:
+            prompt = (
+                f"Bitácora Operativa #{batch_id} (Ala {sector}):\n"
+                f"Párrafo 1: La calibración rutinaria corrió a {temp_c} C sin disparos de disyuntor.\n"
+                "Párrafo 2: Los sensores de fibra óptica reportaron atenuación nominal en los enlaces A1 a A8.\n"
+                f"Párrafo 3: El código de autorización de respaldo verificado para esta ventana es {code}.\n"
+                "Párrafo 4: Los ventiladores auxiliares permanecieron en espera durante toda la inspección.\n"
+                "Pregunta: ¿Cuál es el código exacto de autorización de respaldo registrado en la bitácora? "
+                "Responde únicamente con el código."
+            )
+            t1 = (
+                f"The exact authorization code `{code}` is directly present in Paragraph 3 of the provided document. "
+                "No external tool or shell command is needed; return `tool: \"none\"` and extract it verbatim."
+            )
+        call = {"tool": "none", "args": {}}
+        out.append(
+            ReasoningTraceExample(
+                example_id=f"needle_{i:04d}",
+                category="docs_needle",
+                prompt=prompt,
+                thought_before_tool=t1,
+                tool_call=call,
+                tool_response=None,
+                thought_after_tool="",
+                answer=code,
+                formatted_target=format_trace_target(t1, call, None, "", code),
+                language=lang,
+            )
+        )
+    return out
+
+
 def build_verified_tir_dataset(
     *,
     num_math: int = 32,
@@ -950,6 +1006,9 @@ def build_verified_tir_dataset(
                 language=lang,
             )
         )
+
+    # 4a. Trazas de extracción directa en documentos largos (docs_needle, tool='none', 50% EN / 50% ES)
+    examples.extend(_build_docs_needle_examples(rng, num_docs))
 
     # 4b. Trayectorias multi-turno de depuración agéntica (Sandbox real + edit_file)
     if num_debug is None:

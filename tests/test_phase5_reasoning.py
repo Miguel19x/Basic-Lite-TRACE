@@ -390,5 +390,100 @@ def test_select_grpo_verifiable_examples_filters_only_calc_categories():
     assert {ex.category for ex in selected}.issubset({"math_tir", "docs_synthesis"})
 
 
+def test_verified_tir_dataset_includes_bilingual_docs_needle_without_tools():
+    examples = build_verified_tir_dataset(num_math=12, num_code=12, num_factual=12, general_ratio=0.15, seed=42)
+    needles = [ex for ex in examples if ex.category == "docs_needle"]
+    assert len(needles) >= 6
+    assert {ex.language for ex in needles} == {"en", "es"}
+    assert all(ex.tool_call.get("tool") == "none" for ex in needles)
+    assert all(ex.tool_response is None for ex in needles)
+    assert all(ex.answer in ex.prompt for ex in needles)
+    assert verify_no_bench4b_leakage(examples) is True
+
+
+def test_split_train_val_examples_creates_disjoint_holdout():
+    from scripts.train_phase5_sft_grpo import split_train_val_examples
+
+    examples = build_verified_tir_dataset(num_math=12, num_code=8, num_factual=12, general_ratio=0.15, seed=42)
+    train_ex, val_ex = split_train_val_examples(examples, val_ratio=0.1, min_val=8, max_val=48)
+    assert 8 <= len(val_ex) <= 48
+    assert len(train_ex) + len(val_ex) == len(examples)
+    assert {ex.example_id for ex in train_ex}.isdisjoint({ex.example_id for ex in val_ex})
+
+
+def test_run_sft_loop_early_stops_on_val_plateau():
+    from scripts.train_phase5_sft_grpo import run_sft_loop
+
+    model = torch.nn.Linear(2, 1, bias=False)
+    torch.nn.init.constant_(model.weight, 1.0)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    recorded_weights: dict[int, float] = {}
+    val_curve = iter([0.80, 0.50, 0.55, 0.60])
+
+    def _step_loss(_step: int) -> torch.Tensor:
+        return (model.weight.sum() - 5.0) ** 2
+
+    def _val_loss() -> float:
+        val = next(val_curve)
+        recorded_weights[len(recorded_weights) + 1] = float(model.weight.detach().mean().item())
+        return val
+
+    res = run_sft_loop(
+        model=model,
+        optimizer=optimizer,
+        trainable_params=list(model.parameters()),
+        step_loss_fn=_step_loss,
+        sft_steps=20,
+        grad_accum=1,
+        lr=0.1,
+        backend="cpu",
+        log_every=20,
+        val_loss_fn=_val_loss,
+        eval_every=2,
+        early_stop_patience=2,
+    )
+    assert res["stopped_early_val"] is True
+    assert res["steps_completed"] == 8
+    assert res["best_step"] == 4
+    assert res["restored_best_checkpoint"] is True
+    assert float(model.weight.detach().mean().item()) == pytest.approx(recorded_weights[2])
+
+
+def test_should_stop_grpo_zero_var_streak_triggers_at_threshold():
+    from scripts.train_phase5_sft_grpo import should_stop_grpo_zero_var_streak
+
+    assert should_stop_grpo_zero_var_streak(7, 8) is False
+    assert should_stop_grpo_zero_var_streak(8, 8) is True
+    assert should_stop_grpo_zero_var_streak(12, 0) is False
+
+
+def test_run_sft_loop_evaluates_final_step_when_not_multiple_of_eval_every():
+    from scripts.train_phase5_sft_grpo import run_sft_loop
+
+    model = torch.nn.Linear(2, 1, bias=False)
+    torch.nn.init.constant_(model.weight, 1.0)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    val_curve = iter([0.80, 0.50, 0.20])
+
+    res = run_sft_loop(
+        model=model,
+        optimizer=optimizer,
+        trainable_params=list(model.parameters()),
+        step_loss_fn=lambda _step: (model.weight.sum() - 5.0) ** 2,
+        sft_steps=5,
+        grad_accum=1,
+        lr=0.1,
+        backend="cpu",
+        log_every=5,
+        val_loss_fn=lambda: next(val_curve),
+        eval_every=2,
+        early_stop_patience=2,
+    )
+    assert res["steps_completed"] == 5
+    assert res["best_step"] == 5
+    assert res["best_val_loss"] == pytest.approx(0.20)
+    assert res["restored_best_checkpoint"] is False
+
+
 
 

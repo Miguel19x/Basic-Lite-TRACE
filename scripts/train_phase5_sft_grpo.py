@@ -330,6 +330,27 @@ def should_skip_zero_variance_grpo_step(advantages: list[float], eps: float = 1e
     return all(abs(float(a)) <= eps for a in advantages)
 
 
+def should_stop_grpo_zero_var_streak(consecutive_zero_var: int, max_streak: int) -> bool:
+    """Devuelve True si GRPO alcanzó el umbral de pasos consecutivos con varianza 0 (evita desperdicio de GPU)."""
+    return max_streak > 0 and consecutive_zero_var >= max_streak
+
+
+def split_train_val_examples(
+    examples: list[ReasoningTraceExample],
+    *,
+    val_ratio: float = 0.1,
+    min_val: int = 8,
+    max_val: int = 48,
+) -> tuple[list[ReasoningTraceExample], list[ReasoningTraceExample]]:
+    """Separa un split hold-out determinista para validación SFT sin fuga a los gradientes."""
+    if val_ratio <= 0.0 or len(examples) < max(4, min_val * 2):
+        return list(examples), []
+    val_n = min(max_val, max(min_val, int(round(len(examples) * val_ratio))))
+    if val_n >= len(examples):
+        return list(examples), []
+    return list(examples[:-val_n]), list(examples[-val_n:])
+
+
 def save_xla_or_torch_checkpoint(
     model: Any,
     path: Path,
@@ -363,6 +384,10 @@ def run_sft_loop(
     start_sec: float | None = None,
     checkpoint_path: Path | None = None,
     early_guardrail: bool = False,
+    val_loss_fn: Callable[[], float] | None = None,
+    eval_every: int = 160,
+    early_stop_patience: int = 2,
+    min_val_delta: float = 1e-4,
 ) -> dict[str, Any]:
     """
     Ejecuta el bucle SFT con acumulación de gradiente, decaimiento coseno,
@@ -378,6 +403,13 @@ def run_sft_loop(
     wall_start_sec = clock_fn() if start_sec is None else start_sec
 
     losses: list[float] = []
+    val_history: list[tuple[int, float]] = []
+    best_val_loss: float | None = None
+    best_step = 0
+    no_improve_evals = 0
+    best_trainable_state: list[torch.Tensor] | None = None
+    stopped_early_val = False
+    restored_best_checkpoint = False
     opt_step = 0
     steps_completed = 0
     stopped_early_wall_budget = False
@@ -497,6 +529,34 @@ def run_sft_loop(
                         "Revisa --lr antes de gastar el resto de la sesión TPU."
                     )
 
+        if val_loss_fn is not None and eval_every > 0 and (
+            (steps_completed % eval_every == 0) or (steps_completed == sft_steps)
+        ):
+            val_loss = float(val_loss_fn())
+            if not math.isfinite(val_loss):
+                raise RuntimeError(f"[ABORTADO] Pérdida de validación SFT no finita ({val_loss}) en paso {steps_completed}.")
+            val_history.append((steps_completed, val_loss))
+            if best_val_loss is None or val_loss < (best_val_loss - min_val_delta):
+                best_val_loss = val_loss
+                best_step = steps_completed
+                no_improve_evals = 0
+                best_trainable_state = [p.detach().cpu().clone() for p in trainable_params]
+            else:
+                no_improve_evals += 1
+            print(
+                f"[SFT VAL {steps_completed}/{sft_steps}] val_loss={val_loss:.4f} "
+                f"best={best_val_loss:.4f} (step {best_step}) patience={no_improve_evals}/{early_stop_patience}",
+                flush=True,
+            )
+            if early_stop_patience > 0 and no_improve_evals >= early_stop_patience:
+                stopped_early_val = True
+                print(
+                    f"[SFT EARLY STOP] val_loss sin mejora por {no_improve_evals} evaluaciones consecutivas; "
+                    f"restaurando mejor checkpoint del paso {best_step} (val_loss={best_val_loss:.4f}).",
+                    flush=True,
+                )
+                break
+
         if wall_hit:
             stopped_early_wall_budget = True
             if checkpoint_path is not None:
@@ -508,10 +568,23 @@ def run_sft_loop(
             )
             break
 
+    if best_trainable_state is not None and best_step < steps_completed:
+        with torch.no_grad():
+            for param, saved in zip(trainable_params, best_trainable_state, strict=True):
+                param.copy_(saved.to(device=param.device, dtype=param.dtype))
+        if is_xla and xm is not None:
+            xm.mark_step()
+        restored_best_checkpoint = True
+
     return {
         "losses": losses,
         "steps_completed": steps_completed,
         "stopped_early_wall_budget": stopped_early_wall_budget,
+        "val_history": val_history,
+        "best_val_loss": best_val_loss,
+        "best_step": best_step,
+        "stopped_early_val": stopped_early_val,
+        "restored_best_checkpoint": restored_best_checkpoint,
     }
 
 
@@ -533,6 +606,9 @@ def run_hf_2b_training(
     lora_alpha: int,
     requested_device: str = "auto",
     max_wall_hours: float = 8.0,
+    eval_every: int = 160,
+    early_stop_patience: int = 2,
+    grpo_max_zero_var_streak: int = 8,
 ) -> dict[str, Any]:
     """
     Entrenamiento SFT <think> + TIR + GRPO corto sobre HF 2B (`microsoft/bitnet-b1.58-2B-4T-bf16`).
@@ -665,9 +741,10 @@ def run_hf_2b_training(
             stop_id=stop_id,
         )
 
-    # 1. Fase SFT enmascarada con decaimiento coseno + guardrail temprano en paso 160 + guardia de tiempo
-    def _sft_step_loss(step: int) -> torch.Tensor:
-        ex = examples[step % len(examples)]
+    # 1. Fase SFT enmascarada con split hold-out, decaimiento coseno, early stopping y guardia de tiempo
+    train_examples, val_examples = split_train_val_examples(examples, val_ratio=0.1, min_val=8, max_val=48)
+
+    def _compute_example_loss(ex: ReasoningTraceExample) -> torch.Tensor:
         ids, p_len, mask_list = _encode_sft_with_tool_response_mask(ex)
         if is_xla:
             x_cpu, lmask_cpu = pad_batch_to_static_length(
@@ -687,6 +764,23 @@ def run_hf_2b_training(
             out = model(input_ids=x)
             return sft_loss_on_completion(out.logits, x, pl, pad_id=int(tokenizer.pad_token_id), loss_mask=lmask)
 
+    def _sft_step_loss(step: int) -> torch.Tensor:
+        return _compute_example_loss(train_examples[step % len(train_examples)])
+
+    def _eval_val_loss() -> float:
+        model.eval()
+        total_val = 0.0
+        try:
+            with torch.no_grad():
+                for vex in val_examples:
+                    vloss = _compute_example_loss(vex)
+                    if is_xla and xm is not None:
+                        xm.mark_step()
+                    total_val += float(vloss.detach().item())
+        finally:
+            model.train()
+        return total_val / max(1, len(val_examples))
+
     # `checkpoint_path=None` evita escribir un .pt intermedio redundante de ~4.8 GB en wall-guard,
     # ya que `run_hf_2b_training` procede inmediatamente a `merge_and_unload()` + `save_pretrained(out_dir)`.
     sft_res = run_sft_loop(
@@ -705,6 +799,9 @@ def run_hf_2b_training(
         start_sec=t_wall_start,
         checkpoint_path=None,
         early_guardrail=True,
+        val_loss_fn=_eval_val_loss if val_examples else None,
+        eval_every=eval_every,
+        early_stop_patience=early_stop_patience,
     )
     losses: list[float] = sft_res["losses"]
     stopped_early_wall_budget: bool = bool(sft_res["stopped_early_wall_budget"])
@@ -712,8 +809,10 @@ def run_hf_2b_training(
     # 2. Fase GRPO / RLVR corta verificable (con ejecución real de `calc` si emite `<tool_call>`)
     grpo_metrics: list[dict[str, float]] = []
     grpo_skipped_zero_var_steps = 0
+    grpo_stopped_early_zero_var = False
+    consecutive_zero_var = 0
     reg_calc = TIRToolRegistry()
-    tir_examples = select_grpo_verifiable_examples(examples)
+    tir_examples = select_grpo_verifiable_examples(train_examples)
     grpo_static_len = max(2, max_seq_len + grpo_max_new_tokens)
     if not stopped_early_wall_budget and grpo_steps > 0 and use_lora and tir_examples:
         grpo_lr = lr * 0.25
@@ -794,10 +893,20 @@ def run_hf_2b_training(
             rewards, adv_list = score_group_completions(completions, ex.answer)
             if should_skip_zero_variance_grpo_step(adv_list):
                 grpo_skipped_zero_var_steps += 1
+                consecutive_zero_var += 1
                 grpo_metrics.append(
                     {"loss": 0.0, "kl_mean": 0.0, "ratio_mean": 1.0, "mean_reward": sum(rewards) / len(rewards)}
                 )
+                if should_stop_grpo_zero_var_streak(consecutive_zero_var, grpo_max_zero_var_streak):
+                    grpo_stopped_early_zero_var = True
+                    print(
+                        f"[GRPO EARLY STOP] {consecutive_zero_var} pasos consecutivos con varianza 0 "
+                        f"(paso {step + 1}/{grpo_steps}) — abortando GRPO para evitar desperdicio de GPU.",
+                        flush=True,
+                    )
+                    break
                 continue
+            consecutive_zero_var = 0
 
             # En TPU/XLA fijamos forma estática [G, max_seq_len + grpo_max_new_tokens] para los
             # 3 forwards + 1 backward de GRPO, evitando recompilaciones HLO por forma dinámica.
@@ -911,8 +1020,13 @@ def run_hf_2b_training(
         "sft_steps": int(sft_res["steps_completed"]),
         "sft_loss_start": losses[0] if losses else 0.0,
         "sft_loss_end": losses[-1] if losses else 0.0,
+        "sft_best_val_loss": sft_res["best_val_loss"],
+        "sft_best_step": int(sft_res["best_step"]),
+        "sft_stopped_early_val": bool(sft_res["stopped_early_val"]),
+        "sft_restored_best_checkpoint": bool(sft_res["restored_best_checkpoint"]),
         "grpo_steps": len(grpo_metrics),
         "grpo_skipped_zero_var_steps": grpo_skipped_zero_var_steps,
+        "grpo_stopped_early_zero_var": grpo_stopped_early_zero_var,
         "grpo_last_metrics": grpo_metrics[-1] if grpo_metrics else {},
         "stopped_early_wall_budget": stopped_early_wall_budget,
         "ternary_sanity_sample": sanity_sample,
@@ -953,6 +1067,24 @@ def main() -> None:
         type=float,
         default=8.0,
         help="Límite de horas de reloj antes de guardar checkpoint limpio (Kaggle TPU: 9h máx; <=0 desactiva)",
+    )
+    parser.add_argument(
+        "--eval-every",
+        type=int,
+        default=160,
+        help="Frecuencia (pasos SFT) de evaluación hold-out para early stopping y best_checkpoint (<=0 desactiva)",
+    )
+    parser.add_argument(
+        "--early-stop-patience",
+        type=int,
+        default=2,
+        help="Evaluaciones consecutivas sin mejora en val_loss antes de detener SFT y restaurar el mejor punto",
+    )
+    parser.add_argument(
+        "--grpo-max-zero-var-streak",
+        type=int,
+        default=8,
+        help="Pasos consecutivos de GRPO con varianza 0 antes de cortar GRPO automáticamente (<=0 desactiva)",
     )
     args = parser.parse_args()
 
@@ -999,6 +1131,9 @@ def main() -> None:
             lora_alpha=args.lora_alpha,
             requested_device=args.device,
             max_wall_hours=args.max_wall_hours,
+            eval_every=args.eval_every,
+            early_stop_patience=args.early_stop_patience,
+            grpo_max_zero_var_streak=args.grpo_max_zero_var_streak,
         )
 
     summary["elapsed_sec"] = round(time.perf_counter() - t0, 3)
