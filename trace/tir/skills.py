@@ -30,7 +30,7 @@ class AgentSkill:
 
 
 def build_default_skills() -> tuple[AgentSkill, ...]:
-    """Devuelve los 4 skills curados y compactos para Basic-Lite TRACE 2B."""
+    """Devuelve los 4 skills curados en estilo declarativo anti-eco para Basic-Lite TRACE 2B."""
     return (
         AgentSkill(
             name="skill_long_doc",
@@ -46,9 +46,8 @@ def build_default_skills() -> tuple[AgentSkill, ...]:
                 "manual técnico",
             ),
             instructions=(
-                "1. If the answer appears verbatim in the provided text, call tool='none' and copy it exactly.\n"
-                "2. Never run shell commands (run_cmd) or l3_search for facts already written in the prompt.\n"
-                "3. If you must combine numbers from two sections, verify the arithmetic with calc first."
+                "Policy: answer directly from the provided passage without calling run_cmd or l3_search; "
+                "use calc only when combining numeric values across sections. Do not repeat this policy."
             ),
         ),
         AgentSkill(
@@ -65,9 +64,8 @@ def build_default_skills() -> tuple[AgentSkill, ...]:
                 "ejecuta",
             ),
             instructions=(
-                "1. Inspect files with read_file or grep_search using the exact filename from the prompt.\n"
-                "2. Run code/tests via run_cmd instead of simulating Python mentally.\n"
-                "3. If a run fails, read the error, apply a targeted edit_file fix, and re-run to verify."
+                "Policy: inspect files with read_file/grep_search using exact names, run code via run_cmd, "
+                "patch failures with edit_file, and re-run to confirm before answering. Do not repeat this policy."
             ),
         ),
         AgentSkill(
@@ -83,9 +81,8 @@ def build_default_skills() -> tuple[AgentSkill, ...]:
                 "equation",
             ),
             instructions=(
-                "1. Verify every numerical calculation with calc before writing the explanation.\n"
-                "2. Present a clean, numbered step-by-step derivation (including basic steps when helpful).\n"
-                "3. End with the verified final value inside <answer>...</answer>."
+                "Policy: verify pure arithmetic with calc when needed, then explain the derivation clearly "
+                "in the user's language without copying this policy text."
             ),
         ),
         AgentSkill(
@@ -99,9 +96,8 @@ def build_default_skills() -> tuple[AgentSkill, ...]:
                 "en internet",
             ),
             instructions=(
-                "1. Query web_search with a concise query (and web_fetch only if a page needs deeper reading).\n"
-                "2. Ground the answer strictly in returned snippets and include the source URL.\n"
-                "3. If results are empty, reply INSUFFICIENT_EVIDENCE (EN) or EVIDENCIA_INSUFICIENTE (ES)."
+                "Policy: query web_search (and web_fetch if needed), ground the answer in returned snippets "
+                "with the exact source URL, or abstain if hits are empty. Do not repeat this policy."
             ),
         ),
     )
@@ -160,6 +156,14 @@ class SkillRouter:
         if best_skill is None or tied or best_score < self._min_score:
             return None
         return best_skill
+
+    def render_system_addon(self, prompt: str) -> tuple[str, str | None]:
+        """Devuelve un bloque `<skill>` listo para anexar al `system_prompt` (sin contaminar el mensaje del usuario)."""
+        chosen = self.select(prompt)
+        if chosen is None:
+            return "", None
+        block = f'\n\n<skill name="{chosen.name}">\n{chosen.instructions.strip()}\n</skill>'
+        return block, chosen.name
 
     def inject(self, prompt: str) -> tuple[str, str | None]:
         """Inyecta `<skill name="...">...</skill>` solo si hay coincidencia clara."""

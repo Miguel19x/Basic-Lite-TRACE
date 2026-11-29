@@ -24,6 +24,7 @@ import ctypes
 import json
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -63,6 +64,7 @@ class NativeTraceLMBackend:
         allowed_tools: tuple[str, ...] | None = None,
         repetition_penalty: float = 1.0,
         detect_loops: bool = False,
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     ):
         lm_so = REPO_ROOT / "libtrace_lm.so"
         tok_so = REPO_ROOT / "libtrace_tokenizer.so"
@@ -97,6 +99,7 @@ class NativeTraceLMBackend:
         )
         self.repetition_penalty: float = max(1.0, float(repetition_penalty))
         self.detect_loops: bool = bool(detect_loops)
+        self.system_prompt: str = str(system_prompt)
         self.logits = np.empty(self.vocab_size, dtype=np.float32)
 
     def _bind_symbols(self) -> None:
@@ -202,7 +205,7 @@ class NativeTraceLMBackend:
 
     def _encode_chat(self, prompt: str) -> list[int]:
         out_arr = (ctypes.c_int32 * (self.max_ctx - 64))()
-        sys_msg = DEFAULT_SYSTEM_PROMPT.encode("utf-8")
+        sys_msg = self.system_prompt.encode("utf-8")
         n = int(
             self.tok.trace_tokenizer_format_chat_llama3(
                 self.tok_buf,
@@ -273,6 +276,7 @@ class NativeTraceLMBackend:
         *,
         max_new_tokens: int,
         json_constrained: bool = False,
+        on_token: Callable[[str], None] | None = None,
     ) -> GenerationResult:
         self.lm.trace_lm_kv_reset(self.kv)
         prompt_ids = self._encode_chat(prompt)
@@ -298,6 +302,7 @@ class NativeTraceLMBackend:
         seq = list(prompt_ids)
         gen_ids: list[int] = []
         tok_confs: list[float] = []
+        emitted_len = 0
         # En TRTK v2 (128K LLaMA-3), ID 2 es '#' (NO EOS); parar solo en EOS/EOT reales del vocabulario
         stop_ids = {128001, 128009} if self.vocab_size > 100000 else {259}
         # Modo adaptativo para C3: si el modelo inicia con '<think>', permitir razonamiento
@@ -339,6 +344,13 @@ class NativeTraceLMBackend:
             gen_ids.append(next_id)
             seq.append(next_id)
 
+            if on_token is not None:
+                cur_text = self._decode(gen_ids)
+                safe_text = cur_text.rstrip("\ufffd")
+                if len(safe_text) > emitted_len:
+                    on_token(safe_text[emitted_len:])
+                    emitted_len = len(safe_text)
+
             if (self.detect_loops or self.repetition_penalty > 1.0) and self._has_token_loop(gen_ids):
                 break
 
@@ -366,6 +378,8 @@ class NativeTraceLMBackend:
                 break
 
         text = self._decode(gen_ids)
+        if on_token is not None and len(text) > emitted_len:
+            on_token(text[emitted_len:])
         resp_conf = (
             float(np.exp(np.mean(np.log(np.clip(tok_confs, 1e-6, 1.0)))))
             if tok_confs

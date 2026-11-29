@@ -1,0 +1,541 @@
+# Basic-Lite TRACE
+# Copyright © 2026 Miguel19x
+# Todos los derechos reservados.
+# SPDX-License-Identifier: LicenseRef-Basic-Lite-TRACE-Source-Available
+# Véanse LICENSE.txt y THIRD_PARTY_NOTICES.md.
+
+"""
+Constructor de dataset híbrido para "IA Completa 2B" (Fase 5.5 — estilo Qwen3 / Nemotron 3 / Tülu 3).
+
+Combina dos modos limpios en un solo modelo sin destruir la conversación natural:
+  1. **Modo directo (`no_think`, ~60%):** `<think>\n</think>\n{respuesta natural}` sin `<tool_call>`
+     ni etiquetas robóticas, alimentado por diálogo real EN/ES (datasets abiertos de Hugging Face +
+     anclas conversacionales bilingües).
+  2. **Modo razonamiento / herramientas (`think` / `think_tir`, ~40%):** `<think>...</think>` con
+     derivación limpia o trayectorias TIR verificadas (`calc`, `read_file`, `edit_file`, `run_cmd`,
+     `grep_search`, `l3_search`, `web_search`) y bloques `<skill>` declarativos en el `system_prompt`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import random
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from trace.eval.bench_4domains import build_default_tasks, build_extended_suite
+from trace.reasoning.dataset import ReasoningTraceExample, format_multiturn_trace_target
+from trace.tir.skills import SkillRouter
+
+HYBRID_SYSTEM_PROMPT = (
+    "You are Basic-Lite TRACE, a calm, grounded, bilingual (English/Spanish) AI assistant and local coding agent "
+    "created by Miguel19x.\n"
+    "For greetings, identity questions, everyday conversation, and direct questions, reply naturally and serenely "
+    "in the user's language with an empty <think>\n</think> block and do not call any tool.\n"
+    "Never invent facts, proofs, or code execution outputs. When you are unsure about recent events or unfamiliar "
+    "APIs, verify via web_search/web_fetch or run_cmd, and calmly correct false premises using verified sources.\n"
+    "For math, coding, debugging, or verification tasks, think step by step inside <think>...</think> "
+    "and call a tool via <tool_call>{\"tool\": \"<name>\", \"args\": {...}}</tool_call> only when needed.\n"
+    "Available tools: calc, run_cmd, read_file, write_file, edit_file, grep_search, list_dir, l3_search, "
+    "web_search, web_fetch."
+)
+
+
+@dataclass(frozen=True)
+class HybridChatExample:
+    example_id: str
+    source: str
+    mode: Literal["no_think", "think", "think_tir"]
+    language: Literal["en", "es"]
+    system_prompt: str
+    user_prompt: str
+    assistant_target: str
+
+
+def format_no_think_target(reply: str) -> str:
+    """Formatea una respuesta conversacional directa con bloque `<think>` vacío (estilo Qwen3/Nemotron)."""
+    return f"<think>\n</think>\n{reply.strip()}"
+
+
+def format_hybrid_llama3_prompt(system_prompt: str, user_prompt: str) -> str:
+    """Formatea prompt LLaMA-3 con `system_prompt` explícito (incluyendo `<skill>` opcional)."""
+    return (
+        "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+        f"{system_prompt.strip()}<|eot_id|>"
+        "<|start_header_id|>user<|end_header_id|>\n\n"
+        f"{user_prompt.strip()}<|eot_id|>"
+        "<|start_header_id|>assistant<|end_header_id|>\n\n"
+    )
+
+
+def build_natural_chat_seed_examples() -> list[HybridChatExample]:
+    """Anclas conversacionales bilingües (saludos, seguimiento, instrucciones y charla natural sin herramientas)."""
+    pairs: list[tuple[Literal["en", "es"], str, str]] = [
+        ("es", "Hola", "¡Hola! Soy Basic-Lite TRACE. ¿En qué te puedo ayudar hoy?"),
+        ("es", "¿Quién eres?", "Soy Basic-Lite TRACE, un asistente de IA bilingüe y agente local de programación creado por Miguel19x para ejecutarse de forma eficiente en CPU."),
+        ("es", "¿Quién te creó?", "Fui creado por Miguel Angel Aranguren Ramirez (Miguel19x) como parte del proyecto Basic-Lite TRACE."),
+        ("es", "Buenos días, ¿cómo estás?", "¡Buenos días! Todo en orden por aquí. ¿En qué estás trabajando hoy?"),
+        ("es", "¿Qué puedes hacer?", "Puedo conversar en español o inglés, explicar conceptos paso a paso, verificar datos con búsqueda web o memoria local, y ayudarte a escribir, probar y depurar código en tu equipo."),
+        ("en", "Hello!", "Hello! I am Basic-Lite TRACE. How can I help you today?"),
+        ("en", "Who are you?", "I am Basic-Lite TRACE, a bilingual AI assistant and local coding agent created by Miguel19x to run efficiently on consumer CPUs."),
+        ("en", "Who created you?", "I was created by Miguel Angel Aranguren Ramirez (Miguel19x) as part of the Basic-Lite TRACE project."),
+        (
+            "es",
+            "Previous conversation context:\nUser: Hola\nAssistant: ¡Hola! ¿En qué te puedo ayudar hoy?\n\nCurrent user request:\n¿Qué quiere decir eso?",
+            "Solo te estaba saludando y preguntándote si necesitas ayuda con algún problema, duda o tarea de código.",
+        ),
+        (
+            "es",
+            "Explícame en dos viñetas qué es una memoria caché.",
+            "- Es una memoria pequeña y muy rápida que guarda copias de datos usados recientemente.\n- Reduce el tiempo de espera porque evita consultar cada vez la memoria principal o el disco.",
+        ),
+        (
+            "es",
+            "Responde con una sola palabra: ¿de qué color es el cielo despejado durante el día?",
+            "Azul",
+        ),
+        (
+            "es",
+            "Dame 3 consejos breves para escribir código limpio en Python.",
+            "1. Usa nombres descriptivos para variables y funciones.\n2. Mantén cada función enfocada en una sola responsabilidad.\n3. Escribe pruebas automáticas para los casos normales y los casos límite.",
+        ),
+        (
+            "es",
+            "¿Por qué dividir entre cero no está definido en aritmética?",
+            "Porque si existiera un número k tal que a / 0 = k, entonces k * 0 tendría que ser igual a a; pero cualquier número multiplicado por 0 da 0, lo cual contradice el resultado cuando a ≠ 0.",
+        ),
+        ("en", "Hello!", "Hello! How can I help you today?"),
+        ("en", "Hi, how are you?", "Hi! I am ready to help. What would you like to work on?"),
+        ("en", "What can you help me with?", "I can chat in English or Spanish, explain concepts step by step, solve math problems, and help inspect, edit, or test code locally."),
+        (
+            "en",
+            "Previous conversation context:\nUser: What is overfitting?\nAssistant: Overfitting happens when a model memorizes training patterns instead of generalizing.\n\nCurrent user request:\nCan you explain that simpler?",
+            "Think of studying by memorizing exact practice test answers: you score 100% on that sheet, but struggle when the real exam asks the same idea in different words.",
+        ),
+        (
+            "en",
+            "Explain in exactly two bullet points what RAM is.",
+            "- RAM is fast temporary memory that stores active programs and data while a computer is running.\n- Its contents are cleared when the machine powers off, unlike permanent SSD or disk storage.",
+        ),
+        (
+            "en",
+            "Reply with a single word: what is the opposite of hot?",
+            "Cold",
+        ),
+        (
+            "en",
+            "Give 3 concise tips for debugging a failing Python test.",
+            "1. Read the exact assertion message and traceback line first.\n2. Reproduce the failure with the smallest possible input.\n3. Check assumptions about types, edge cases, and mutable state.",
+        ),
+        (
+            "en",
+            "Why is 0! equal to 1?",
+            "Because n! counts how many ways you can arrange n distinct objects, and there is exactly 1 way to arrange 0 objects (the empty arrangement). It also keeps the identity n! = n * (n - 1)! consistent at n = 1.",
+        ),
+    ]
+    out: list[HybridChatExample] = []
+    for i, (lang, user_p, reply) in enumerate(pairs):
+        out.append(
+            HybridChatExample(
+                example_id=f"chat_seed_{i:04d}",
+                source="natural_chat",
+                mode="no_think",
+                language=lang,
+                system_prompt=HYBRID_SYSTEM_PROMPT,
+                user_prompt=user_p,
+                assistant_target=format_no_think_target(reply),
+            )
+        )
+    return out
+
+
+def normalize_hf_messages_row(
+    row: dict[str, Any],
+    *,
+    example_id: str,
+    source: str,
+    max_prompt_chars: int = 1600,
+    max_reply_chars: int = 1600,
+) -> HybridChatExample | None:
+    """Convierte una fila estándar de Hugging Face (`messages` o `conversations`) a `HybridChatExample`."""
+    msgs = row.get("messages") or row.get("conversations")
+    if not isinstance(msgs, list) or len(msgs) < 2:
+        return None
+
+    user_text = ""
+    assistant_text = ""
+    for msg in msgs:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or msg.get("from") or "").lower()
+        content = str(msg.get("content") or msg.get("value") or "").strip()
+        if not content:
+            continue
+        if role in ("user", "human") and not user_text:
+            user_text = content
+        elif role in ("assistant", "gpt", "model") and user_text and not assistant_text:
+            assistant_text = content
+            break
+
+    if not user_text or not assistant_text:
+        return None
+    if len(user_text) > max_prompt_chars or len(assistant_text) > max_reply_chars:
+        return None
+
+    lower_u = user_text.lower()
+    is_es = any(tok in lower_u for tok in ("¿", "¡", " qué ", " cómo ", " para ", " explica ", " español"))
+    lang: Literal["en", "es"] = "es" if is_es else "en"
+    has_think = "<think>" in assistant_text and "</think>" in assistant_text
+    target = assistant_text if has_think else format_no_think_target(assistant_text)
+    mode: Literal["no_think", "think"] = "think" if has_think else "no_think"
+    return HybridChatExample(
+        example_id=example_id,
+        source=source,
+        mode=mode,
+        language=lang,
+        system_prompt=HYBRID_SYSTEM_PROMPT,
+        user_prompt=user_text,
+        assistant_target=target,
+    )
+
+
+def load_hf_chat_examples(
+    dataset_id: str,
+    *,
+    config_name: str | None = None,
+    split: str = "train",
+    max_samples: int = 2000,
+    seed: int = 42,
+    shuffle_buffer: int = 2048,
+) -> list[HybridChatExample]:
+    """Carga un subconjunto curado y barajado de un dataset abierto de Hugging Face (`datasets` opcional)."""
+    try:
+        from datasets import load_dataset  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "Para cargar datasets reales de Hugging Face instala `datasets` (`pip install datasets`)."
+        ) from exc
+
+    if config_name:
+        ds = load_dataset(dataset_id, config_name, split=split, streaming=True)
+    else:
+        ds = load_dataset(dataset_id, split=split, streaming=True)
+    if shuffle_buffer > 0 and hasattr(ds, "shuffle"):
+        ds = ds.shuffle(seed=seed, buffer_size=shuffle_buffer)
+    out: list[HybridChatExample] = []
+    for idx, row in enumerate(ds):
+        if len(out) >= max_samples:
+            break
+        ex = normalize_hf_messages_row(row, example_id=f"hf_{seed}_{idx:06d}", source=dataset_id)
+        if ex is not None:
+            out.append(ex)
+    return out
+
+
+def convert_tir_to_hybrid_examples(
+    tir_examples: list[ReasoningTraceExample],
+    *,
+    skill_router: SkillRouter | None = None,
+    skill_fraction_mod: int = 4,
+) -> list[HybridChatExample]:
+    """Adapta trazas TIR verificadas al esquema híbrido con `<skill>` declarativo en `system_prompt`."""
+    router = skill_router if skill_router is not None else SkillRouter()
+    out: list[HybridChatExample] = []
+    seen_buckets: dict[tuple[str, str], int] = {}
+    for ex in tir_examples:
+        sys_prompt = HYBRID_SYSTEM_PROMPT
+        user_prompt = ex.prompt
+        # Si ya traía <skill> en el prompt del usuario, limpiarlo y moverlo al bloque system
+        if user_prompt.startswith("<skill ") and "</skill>" in user_prompt:
+            user_prompt = user_prompt.split("</skill>", 1)[1].lstrip()
+        if ex.category in {"docs_needle", "docs_synthesis", "code_tir", "math_pedagogical", "web_search_tir"}:
+            bucket = (ex.category, ex.language)
+            c = seen_buckets.get(bucket, 0)
+            seen_buckets[bucket] = c + 1
+            if skill_fraction_mod > 0 and (c % skill_fraction_mod == 0):
+                addon, _chosen = router.render_system_addon(user_prompt)
+                if addon:
+                    sys_prompt = f"{HYBRID_SYSTEM_PROMPT}{addon}"
+
+        is_no_tool_general = ex.category == "general_no_tool"
+        if is_no_tool_general:
+            target = format_no_think_target(ex.answer)
+            mode: Literal["no_think", "think", "think_tir"] = "no_think"
+        else:
+            target = ex.formatted_target
+            mode = "think_tir"
+        out.append(
+            HybridChatExample(
+                example_id=ex.example_id,
+                source=f"tir_{ex.category}",
+                mode=mode,
+                language=ex.language,
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                assistant_target=target,
+            )
+        )
+    return out
+
+
+def verify_no_hybrid_bench4b_leakage(examples: list[HybridChatExample]) -> bool:
+    """Verifica que ningún ejemplo híbrido filtre prompts o marcadores ocultos de `bench_4domains`."""
+    hidden = build_default_tasks() + build_extended_suite()
+    hidden_prompts = {t.prompt.strip() for t in hidden}
+    hidden_markers = {"DELTA-7492", "ORION-5814", "VEGA-3091", "LYRA-8842", "SIRIO-4179"}
+    for ex in examples:
+        if ex.user_prompt.strip() in hidden_prompts:
+            return False
+        for m in hidden_markers:
+            if m in ex.user_prompt or m in ex.assistant_target:
+                return False
+    return True
+
+
+def build_serene_grounding_and_web_code_examples() -> list[HybridChatExample]:
+    """
+    Trazas de alta señal para:
+      1. Rectificación serena de premisas falsas o no verificadas mediante `web_search`.
+      2. Ciclo completo `web_search -> write_file -> run_cmd [error] -> edit_file -> run_cmd [ok]`.
+    """
+    riemann_es_target = format_multiturn_trace_target(
+        turns=[
+            (
+                "The user asks about a supposed recent resolution of the Riemann Hypothesis. "
+                "Never assume the premise is true; verify current status with `web_search`.",
+                {"tool": "web_search", "args": {"query": "Riemann hypothesis proof status verified", "top_k": 2}},
+                {
+                    "ok": True,
+                    "results": [
+                        {
+                            "title": "Riemann Hypothesis - Clay Mathematics Institute",
+                            "url": "https://www.claymath.org/millennium/riemann-hypothesis/",
+                            "snippet": "The Riemann Hypothesis remains unsolved. No peer-reviewed proof has been accepted by the mathematical community.",
+                        }
+                    ],
+                },
+            )
+        ],
+        final_thought=(
+            "The verified source confirms the Riemann Hypothesis remains unsolved. "
+            "Calmly clarify the premise in Spanish and cite the URL."
+        ),
+        answer=(
+            "Según la información verificada del Clay Mathematics Institute "
+            "(https://www.claymath.org/millennium/riemann-hypothesis/), la hipótesis de Riemann sigue abierta "
+            "y no existe una demostración aceptada con revisión por pares. Con frecuencia circulan preprints "
+            "en línea que afirman resolverla, pero hasta ahora ninguno ha sido validado oficialmente."
+        ),
+    )
+
+    riemann_en_target = format_multiturn_trace_target(
+        turns=[
+            (
+                "Verify whether the Riemann Hypothesis has an accepted recent proof using `web_search` before answering.",
+                {"tool": "web_search", "args": {"query": "Riemann hypothesis solved peer reviewed proof", "top_k": 2}},
+                {
+                    "ok": True,
+                    "results": [
+                        {
+                            "title": "Riemann Hypothesis - Clay Mathematics Institute",
+                            "url": "https://www.claymath.org/millennium/riemann-hypothesis/",
+                            "snippet": "The Riemann Hypothesis remains unsolved. No peer-reviewed proof has been accepted.",
+                        }
+                    ],
+                },
+            )
+        ],
+        final_thought="The source confirms it is still open. Calmly correct the premise and cite the URL.",
+        answer=(
+            "According to the Clay Mathematics Institute "
+            "(https://www.claymath.org/millennium/riemann-hypothesis/), the Riemann Hypothesis remains unsolved "
+            "with no peer-reviewed proof accepted by the mathematical community. Preprints claiming proofs "
+            "appear periodically, so it is best to wait for formal verification."
+        ),
+    )
+
+    web_code_es_target = format_multiturn_trace_target(
+        turns=[
+            (
+                "Look up Python `urllib.parse.urlparse` usage briefly via `web_search`, then write and test `parse_host.py`.",
+                {"tool": "web_search", "args": {"query": "python urllib.parse urlparse hostname example", "top_k": 1}},
+                {
+                    "ok": True,
+                    "results": [
+                        {
+                            "title": "urllib.parse — Parse URLs into components",
+                            "url": "https://docs.python.org/3/library/urllib.parse.html",
+                            "snippet": "urlparse('https://example.com:8080/path').hostname returns 'example.com'.",
+                        }
+                    ],
+                },
+            ),
+            (
+                "Write `parse_host.py` to extract the hostname and test it in the sandbox.",
+                {
+                    "tool": "write_file",
+                    "args": {
+                        "path": "parse_host.py",
+                        "content": "from urllib.parse import urlparse\nprint(urlparse('https://example.com:8080/api').host)\n",
+                    },
+                },
+                {"ok": True, "bytes_written": 84},
+            ),
+            (
+                "Execute `parse_host.py` with `run_cmd` to verify it works.",
+                {"tool": "run_cmd", "args": {"argv": ["python3", "parse_host.py"]}},
+                {
+                    "ok": True,
+                    "returncode": 1,
+                    "stdout": "",
+                    "stderr": "AttributeError: 'ParseResult' object has no attribute 'host'",
+                },
+            ),
+            (
+                "The attribute is `.hostname`, not `.host`. Patch `parse_host.py` with `edit_file`.",
+                {
+                    "tool": "edit_file",
+                    "args": {"path": "parse_host.py", "old_str": ").host)", "new_str": ").hostname)"},
+                },
+                {"ok": True, "path": "parse_host.py", "replacements": 1},
+            ),
+            (
+                "Re-run `parse_host.py` to confirm it passes cleanly.",
+                {"tool": "run_cmd", "args": {"argv": ["python3", "parse_host.py"]}},
+                {"ok": True, "returncode": 0, "stdout": "example.com\n", "stderr": ""},
+            ),
+        ],
+        final_thought="Execution succeeded (`example.com`). Deliver a concise, verified summary in Spanish.",
+        answer=(
+            "Consulté la documentación de `urllib.parse` (https://docs.python.org/3/library/urllib.parse.html), "
+            "creé `parse_host.py`, corregí el atributo `.host` a `.hostname` tras verificar la ejecución y "
+            "confirmé que imprime `example.com` con código de salida 0."
+        ),
+    )
+
+    web_code_en_target = format_multiturn_trace_target(
+        turns=[
+            (
+                "Check `pathlib.Path.read_text` syntax with `web_search`, write `count_lines.py`, and verify via `run_cmd`.",
+                {"tool": "web_search", "args": {"query": "python pathlib Path read_text encoding", "top_k": 1}},
+                {
+                    "ok": True,
+                    "results": [
+                        {
+                            "title": "pathlib — Object-oriented filesystem paths",
+                            "url": "https://docs.python.org/3/library/pathlib.html",
+                            "snippet": "Path.read_text(encoding='utf-8') returns the decoded contents of the file.",
+                        }
+                    ],
+                },
+            ),
+            (
+                "Write `count_lines.py` and run it to test.",
+                {
+                    "tool": "write_file",
+                    "args": {
+                        "path": "count_lines.py",
+                        "content": "from pathlib import Path\nprint(len(Path('count_lines.py').read_text(encoding='utf-8').splitlines()))\n",
+                    },
+                },
+                {"ok": True, "bytes_written": 99},
+            ),
+            (
+                "Run `count_lines.py` via `run_cmd` to confirm it executes without error.",
+                {"tool": "run_cmd", "args": {"argv": ["python3", "count_lines.py"]}},
+                {"ok": True, "returncode": 0, "stdout": "2\n", "stderr": ""},
+            ),
+        ],
+        final_thought="The script ran cleanly and printed `2`. Summarize calmly.",
+        answer=(
+            "I verified `Path.read_text` in the Python docs (https://docs.python.org/3/library/pathlib.html), "
+            "created `count_lines.py`, and confirmed via `run_cmd` that it runs cleanly and prints `2`."
+        ),
+    )
+
+    return [
+        HybridChatExample(
+            example_id="serene_grounding_riemann_es",
+            source="serene_grounding",
+            mode="think_tir",
+            language="es",
+            system_prompt=HYBRID_SYSTEM_PROMPT,
+            user_prompt="¿Qué pasó con la resolución de la hipótesis de Riemann que se resolvió hace poco?",
+            assistant_target=riemann_es_target,
+        ),
+        HybridChatExample(
+            example_id="serene_grounding_riemann_en",
+            source="serene_grounding",
+            mode="think_tir",
+            language="en",
+            system_prompt=HYBRID_SYSTEM_PROMPT,
+            user_prompt="What happened with the recent proof that solved the Riemann Hypothesis?",
+            assistant_target=riemann_en_target,
+        ),
+        HybridChatExample(
+            example_id="web_to_code_es",
+            source="web_to_code",
+            mode="think_tir",
+            language="es",
+            system_prompt=HYBRID_SYSTEM_PROMPT,
+            user_prompt="Busca cómo extraer el hostname de una URL con urllib.parse en Python, escribe `parse_host.py`, compruébalo y dime el resultado.",
+            assistant_target=web_code_es_target,
+        ),
+        HybridChatExample(
+            example_id="web_to_code_en",
+            source="web_to_code",
+            mode="think_tir",
+            language="en",
+            system_prompt=HYBRID_SYSTEM_PROMPT,
+            user_prompt="Look up how to read a UTF-8 file with Python pathlib, write `count_lines.py`, verify it runs, and report the output.",
+            assistant_target=web_code_en_target,
+        ),
+    ]
+
+
+def build_hybrid_complete_dataset(
+    chat_examples: list[HybridChatExample],
+    tir_examples: list[ReasoningTraceExample],
+    *,
+    target_chat_ratio: float = 0.60,
+    seed: int = 42,
+) -> list[HybridChatExample]:
+    """
+    Construye la mezcla final balanceada (~60% chat directo `no_think` / ~40% `<think>` + TIR),
+    deduplicada por prompt normalizado y verificada contra fuga de `bench_4domains`.
+    """
+    rng = random.Random(seed)
+    hybrid_tir = convert_tir_to_hybrid_examples(tir_examples)
+    serene_and_web = build_serene_grounding_and_web_code_examples()
+    chat_pool = list(chat_examples) + [ex for ex in hybrid_tir if ex.mode == "no_think"]
+    think_pool = list(serene_and_web) + [ex for ex in hybrid_tir if ex.mode != "no_think"]
+
+    def _dedup(items: list[HybridChatExample]) -> list[HybridChatExample]:
+        seen: set[str] = set()
+        unique: list[HybridChatExample] = []
+        for item in items:
+            key = hashlib.sha1(item.user_prompt.strip().lower().encode("utf-8")).hexdigest()
+            if key not in seen:
+                seen.add(key)
+                unique.append(item)
+        return unique
+
+    chat_unique = _dedup(chat_pool)
+    think_unique = _dedup(think_pool)
+    # Conservar siempre intactas las anclas de identidad/chat natural; solo limitar `think_unique`
+    # si excede la proporción objetivo (nunca descartar miles de ejemplos reales de Hugging Face).
+    seed_anchors = [ex for ex in chat_unique if ex.source == "natural_chat"]
+    other_chat = [ex for ex in chat_unique if ex.source != "natural_chat"]
+    rng.shuffle(other_chat)
+    rng.shuffle(think_unique)
+    chat_unique = seed_anchors + other_chat
+
+    if chat_unique and think_unique and 0.0 < target_chat_ratio < 1.0:
+        max_think = int(round(len(chat_unique) * (1.0 - target_chat_ratio) / target_chat_ratio))
+        if len(think_unique) > max_think and max_think > 0:
+            think_unique = think_unique[:max_think]
+
+    combined = chat_unique + think_unique
+    rng.shuffle(combined)
+    assert verify_no_hybrid_bench4b_leakage(combined), "Fuga detectada en dataset híbrido"
+    return combined

@@ -31,6 +31,8 @@ from typing import Any
 
 from scripts.run_bench_4b import NativeTraceLMBackend
 from trace.eval.agent_loop import AgentLoopResult, run_agent_loop
+from trace.reasoning.dataset import DEFAULT_SYSTEM_PROMPT
+from trace.reasoning.hybrid_dataset import HYBRID_SYSTEM_PROMPT
 from trace.tir import L3Encyclopedia, Sandbox, SandboxPolicy, SkillRouter, TIRToolRegistry, WebToolClient
 from trace.tir.sandbox import DEFAULT_ALLOWED_COMMANDS
 
@@ -112,9 +114,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Activa el enrutador compacto de skills (opt-in; default: --no-skills)",
     )
-    parser.add_argument("--max-turns", type=int, default=4, help="Máximo de turnos por consulta")
-    parser.add_argument("--max-new-tokens", type=int, default=256, help="Presupuesto máximo de tokens por turno")
-    parser.add_argument("--max-ctx", type=int, default=1024, help="Ventana de contexto máxima del motor C")
+    parser.add_argument("--max-turns", type=int, default=8, help="Máximo de turnos por consulta (soporta buscar->escribir->probar->corregir)")
+    parser.add_argument("--max-new-tokens", type=int, default=1024, help="Presupuesto máximo de tokens por turno (soporta páginas HTML/scripts)")
+    parser.add_argument("--max-ctx", type=int, default=4096, help="Ventana de contexto máxima del motor C (nativa 4K en 2B)")
+    parser.add_argument(
+        "--stream",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Imprime tokens crudos en vivo durante la generación (default: --no-stream para salida limpia)",
+    )
+    parser.add_argument(
+        "--system-mode",
+        choices=["phase5", "hybrid"],
+        default="phase5",
+        help="Prompt de sistema: 'phase5' (v1-v3) o 'hybrid' (Fase 5.5 con <think> ON/OFF)",
+    )
     parser.add_argument(
         "--rep-penalty",
         type=float,
@@ -149,21 +163,58 @@ def build_agent_runtime(
     return registry, l3_store, skill_router
 
 
+class _StreamingBackendProxy:
+    """Envuelve un backend para imprimir tokens en tiempo real cuando `stream=True`."""
+
+    def __init__(self, backend: Any, *, stream: bool) -> None:
+        self._backend = backend
+        self._stream = bool(stream)
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        max_new_tokens: int,
+        json_constrained: bool = False,
+    ) -> Any:
+        if not self._stream:
+            return self._backend.generate(prompt, max_new_tokens=max_new_tokens, json_constrained=json_constrained)
+
+        def _emit(chunk: str) -> None:
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+
+        try:
+            res = self._backend.generate(
+                prompt,
+                max_new_tokens=max_new_tokens,
+                json_constrained=json_constrained,
+                on_token=_emit,
+            )
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            return res
+        except TypeError:
+            return self._backend.generate(prompt, max_new_tokens=max_new_tokens, json_constrained=json_constrained)
+
+
 def run_single_prompt(
     prompt: str,
     backend: Any,
     registry: TIRToolRegistry,
     *,
     skill_router: SkillRouter | None = None,
-    max_turns: int = 4,
-    max_new_tokens: int = 192,
+    max_turns: int = 8,
+    max_new_tokens: int = 1024,
     show_think: bool = False,
     show_tools: bool = False,
+    stream: bool = False,
 ) -> str:
     """Ejecuta una consulta completa en `run_agent_loop` y devuelve el texto formateado."""
+    active_backend = _StreamingBackendProxy(backend, stream=stream) if stream else backend
     res = run_agent_loop(
         prompt,
-        backend,
+        active_backend,
         registry,
         max_turns=max_turns,
         max_new_tokens_per_turn=max(64, max_new_tokens),
@@ -178,6 +229,7 @@ def main(argv: list[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
     os.environ.setdefault("OMP_NUM_THREADS", "2")
 
+    sys_prompt = HYBRID_SYSTEM_PROMPT if args.system_mode == "hybrid" else DEFAULT_SYSTEM_PROMPT
     registry, l3_store, skill_router = build_agent_runtime(args)
     backend = NativeTraceLMBackend(
         args.model,
@@ -185,6 +237,7 @@ def main(argv: list[str] | None = None) -> None:
         max_ctx=args.max_ctx,
         repetition_penalty=args.rep_penalty,
         detect_loops=True,
+        system_prompt=sys_prompt,
     )
     try:
         if args.prompt.strip():
@@ -197,8 +250,10 @@ def main(argv: list[str] | None = None) -> None:
                 max_new_tokens=args.max_new_tokens,
                 show_think=args.show_think,
                 show_tools=args.show_tools,
+                stream=bool(args.stream),
             )
-            print(out)
+            if not args.stream or args.show_tools or args.show_think:
+                print(out)
             return
 
         history: list[tuple[str, str]] = []
@@ -226,18 +281,22 @@ def main(argv: list[str] | None = None) -> None:
                 continue
 
             full_prompt = format_conversation_prompt(history, user_prompt)
-            out = run_single_prompt(
+            active_backend = _StreamingBackendProxy(backend, stream=bool(args.stream)) if args.stream else backend
+            loop_res = run_agent_loop(
                 full_prompt,
-                backend,
+                active_backend,
                 registry,
-                skill_router=skill_router,
                 max_turns=args.max_turns,
-                max_new_tokens=args.max_new_tokens,
-                show_think=args.show_think,
-                show_tools=args.show_tools,
+                max_new_tokens_per_turn=max(64, args.max_new_tokens),
+                reserve_answer_tokens=min(64, max(24, args.max_new_tokens // 3)),
+                json_constrained=False,
+                skill_router=skill_router,
             )
-            history.append((user_prompt, extract_answer_text(out) or out))
-            print(f"\n{out}")
+            out = format_agent_reply(loop_res, show_think=args.show_think, show_tools=args.show_tools)
+            clean_reply = extract_answer_text(loop_res.final_text) or loop_res.final_text.strip()
+            history.append((user_prompt, clean_reply))
+            if not args.stream or args.show_tools or args.show_think:
+                print(f"\n{out}")
     finally:
         backend.close()
         l3_store.close()
