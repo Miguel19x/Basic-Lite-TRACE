@@ -95,6 +95,17 @@ int trace_tokenizer_format_chat_llama3(
     int max_tokens
 );
 
+// Formateo multi-turno LLaMA-3 nativo (roles/contents arbitrarios: system, user, assistant, ...)
+int trace_tokenizer_format_chat_llama3_messages(
+    const TraceTokenizer* tok,
+    const char* const* roles,
+    const char* const* contents,
+    int num_messages,
+    int add_generation_prompt,
+    int32_t* out_tokens,
+    int max_tokens
+);
+
 // Funciones de conveniencia de asignación dinámica
 TraceTokenizer* trace_tok_load(const char* bin_path);
 void trace_tok_free(TraceTokenizer* tok);

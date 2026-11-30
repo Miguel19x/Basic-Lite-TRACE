@@ -20,6 +20,7 @@ from scripts.trace_agent import (
     extract_answer_text,
     format_agent_reply,
     format_conversation_prompt,
+    format_history_assistant_turn,
     run_single_prompt,
 )
 from trace.eval.agent_loop import AgentLoopResult, ToolTraceEntry
@@ -128,3 +129,75 @@ def test_repetition_penalty_penalizes_only_seen_tokens() -> None:
 def test_has_token_loop_detects_repeating_ngrams() -> None:
     assert NativeTraceLMBackend._has_token_loop([1, 2, 3, 4, 5, 6, 7, 8, 9]) is False
     assert NativeTraceLMBackend._has_token_loop([99, 10, 20, 30, 10, 20, 30, 10, 20, 30]) is True
+
+
+def test_format_history_assistant_turn_and_native_multiturn_c_tokenizer() -> None:
+    assert format_history_assistant_turn("Hola", system_mode="hybrid") == "<think>\n</think>\nHola"
+    assert format_history_assistant_turn("<think>\n</think>\nHola", system_mode="hybrid") == "<think>\n</think>\nHola"
+    assert format_history_assistant_turn("Hola", system_mode="phase5") == "Hola"
+    assert build_arg_parser().parse_args([]).rep_penalty == pytest.approx(1.0)
+
+    import ctypes
+
+    lib_path = Path("libtrace_tokenizer.so").resolve()
+    tok_candidates = [
+        Path("checkpoints/bitnet_2b_phase55_v4_tok.bin"),
+        Path("checkpoints/bitnet_2b_phase5_v3_tok.bin"),
+        Path("checkpoints/bitnet_2b_tok_v2.bin"),
+    ]
+    tok_path = next((p for p in tok_candidates if p.exists()), None)
+    if not lib_path.exists() or tok_path is None:
+        return
+
+    lib = ctypes.CDLL(str(lib_path))
+    lib.trace_tokenizer_sizeof.restype = ctypes.c_size_t
+    lib.trace_tokenizer_load.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.trace_tokenizer_load.restype = ctypes.c_int
+    lib.trace_tokenizer_free.argtypes = [ctypes.c_void_p]
+    lib.trace_tokenizer_format_chat_llama3.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int,
+    ]
+    lib.trace_tokenizer_format_chat_llama3.restype = ctypes.c_int
+    lib.trace_tokenizer_format_chat_llama3_messages.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int,
+    ]
+    lib.trace_tokenizer_format_chat_llama3_messages.restype = ctypes.c_int
+
+    buf = ctypes.create_string_buffer(int(lib.trace_tokenizer_sizeof()))
+    assert lib.trace_tokenizer_load(buf, str(tok_path).encode("utf-8")) == 0
+    try:
+        out_single = (ctypes.c_int32 * 512)()
+        out_multi_1 = (ctypes.c_int32 * 512)()
+        out_multi_2 = (ctypes.c_int32 * 512)()
+        n1 = lib.trace_tokenizer_format_chat_llama3(buf, b"SYS", b"Hola", 1, out_single, 512)
+        roles1 = (ctypes.c_char_p * 2)(b"system", b"user")
+        cont1 = (ctypes.c_char_p * 2)(b"SYS", b"Hola")
+        n1m = lib.trace_tokenizer_format_chat_llama3_messages(buf, roles1, cont1, 2, 1, out_multi_1, 512)
+        assert n1 == n1m
+        assert [out_single[i] for i in range(n1)] == [out_multi_1[i] for i in range(n1m)]
+
+        roles2 = (ctypes.c_char_p * 4)(b"system", b"user", b"assistant", b"user")
+        cont2 = (ctypes.c_char_p * 4)(
+            b"SYS",
+            b"Hola <|eot_id|>",
+            b'<think>\n</think>\n<tool_response>{"ok":true}</tool_response> Hola!',
+            b"Todo bien?",
+        )
+        n2m = lib.trace_tokenizer_format_chat_llama3_messages(buf, roles2, cont2, 4, 1, out_multi_2, 512)
+        toks2 = [out_multi_2[i] for i in range(n2m)]
+        assert n2m > n1m
+        assert toks2.count(128006) == 5  # system + user1 + assistant1 + user2 + gen prompt assistant
+        assert toks2.count(128009) == 4  # exact eot_id count: <|eot_id|> in content is NOT injected as special token
+    finally:
+        lib.trace_tokenizer_free(buf)

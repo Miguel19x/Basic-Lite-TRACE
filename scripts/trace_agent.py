@@ -73,6 +73,14 @@ def format_agent_reply(
     return "\n\n".join(s for s in sections if s)
 
 
+def format_history_assistant_turn(reply: str, *, system_mode: str) -> str:
+    """Formatea un turno de asistente guardado en historial para coincidir con el formato de entrenamiento."""
+    cleaned = reply.strip()
+    if system_mode == "hybrid" and cleaned and "<think>" not in cleaned:
+        return f"<think>\n</think>\n{cleaned}"
+    return cleaned
+
+
 def format_conversation_prompt(
     history: list[tuple[str, str]],
     user_prompt: str,
@@ -292,10 +300,10 @@ def main(argv: list[str] | None = None) -> None:
                 print("Skills activos:", ", ".join(names) if names else "(desactivados)")
                 continue
 
-            full_prompt = format_conversation_prompt(history, user_prompt)
+            backend.conversation_history = list(history[-4:])
             active_backend = _StreamingBackendProxy(backend, stream=bool(args.stream)) if args.stream else backend
             loop_res = run_agent_loop(
-                full_prompt,
+                user_prompt,
                 active_backend,
                 registry,
                 max_turns=args.max_turns,
@@ -307,7 +315,7 @@ def main(argv: list[str] | None = None) -> None:
             )
             out = format_agent_reply(loop_res, show_think=args.show_think, show_tools=args.show_tools)
             clean_reply = extract_answer_text(loop_res.final_text) or loop_res.final_text.strip()
-            history.append((user_prompt, clean_reply))
+            history.append((user_prompt, format_history_assistant_turn(clean_reply, system_mode=args.system_mode)))
             if not args.stream or args.show_tools or args.show_think:
                 print(f"\n{out}")
     finally:

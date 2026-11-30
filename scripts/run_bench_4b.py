@@ -100,6 +100,7 @@ class NativeTraceLMBackend:
         self.repetition_penalty: float = max(1.0, float(repetition_penalty))
         self.detect_loops: bool = bool(detect_loops)
         self.system_prompt: str = str(system_prompt)
+        self.conversation_history: list[tuple[str, str]] = []
         self.logits = np.empty(self.vocab_size, dtype=np.float32)
 
     def _bind_symbols(self) -> None:
@@ -161,6 +162,17 @@ class NativeTraceLMBackend:
             ctypes.c_int,
         ]
         tok.trace_tokenizer_format_chat_llama3.restype = ctypes.c_int
+        if hasattr(tok, "trace_tokenizer_format_chat_llama3_messages"):
+            tok.trace_tokenizer_format_chat_llama3_messages.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_char_p),
+                ctypes.POINTER(ctypes.c_char_p),
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_int,
+            ]
+            tok.trace_tokenizer_format_chat_llama3_messages.restype = ctypes.c_int
 
         tok.trace_json_grammar_sizeof.restype = ctypes.c_size_t
         tok.trace_json_grammar_init.argtypes = [ctypes.c_void_p]
@@ -205,17 +217,46 @@ class NativeTraceLMBackend:
 
     def _encode_chat(self, prompt: str) -> list[int]:
         out_arr = (ctypes.c_int32 * (self.max_ctx - 64))()
-        sys_msg = self.system_prompt.encode("utf-8")
-        n = int(
-            self.tok.trace_tokenizer_format_chat_llama3(
-                self.tok_buf,
-                sys_msg,
-                prompt.encode("utf-8"),
-                1,
-                out_arr,
-                len(out_arr),
+        history = getattr(self, "conversation_history", ())
+        n = 0
+        if history and hasattr(self.tok, "trace_tokenizer_format_chat_llama3_messages"):
+            roles_b: list[bytes] = []
+            contents_b: list[bytes] = []
+            if self.system_prompt:
+                roles_b.append(b"system")
+                contents_b.append(self.system_prompt.encode("utf-8"))
+            for prev_u, prev_a in history:
+                roles_b.append(b"user")
+                contents_b.append(str(prev_u).encode("utf-8"))
+                roles_b.append(b"assistant")
+                contents_b.append(str(prev_a).encode("utf-8"))
+            roles_b.append(b"user")
+            contents_b.append(prompt.encode("utf-8"))
+            roles_arr = (ctypes.c_char_p * len(roles_b))(*roles_b)
+            contents_arr = (ctypes.c_char_p * len(contents_b))(*contents_b)
+            n = int(
+                self.tok.trace_tokenizer_format_chat_llama3_messages(
+                    self.tok_buf,
+                    roles_arr,
+                    contents_arr,
+                    len(roles_b),
+                    1,
+                    out_arr,
+                    len(out_arr),
+                )
             )
-        )
+        if n <= 0:
+            sys_msg = self.system_prompt.encode("utf-8")
+            n = int(
+                self.tok.trace_tokenizer_format_chat_llama3(
+                    self.tok_buf,
+                    sys_msg,
+                    prompt.encode("utf-8"),
+                    1,
+                    out_arr,
+                    len(out_arr),
+                )
+            )
         if n <= 0:
             n = int(
                 self.tok.trace_tokenizer_encode(

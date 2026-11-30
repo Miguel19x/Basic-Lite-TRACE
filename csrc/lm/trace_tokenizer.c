@@ -748,6 +748,33 @@ int trace_tokenizer_format_chat_llama3(
     return pos;
 }
 
+int trace_tokenizer_format_chat_llama3_messages(
+    const TraceTokenizer* tok,
+    const char* const* roles,
+    const char* const* contents,
+    int num_messages,
+    int add_generation_prompt,
+    int32_t* out_tokens,
+    int max_tokens
+) {
+    if (!tok || !out_tokens || max_tokens <= 0 || num_messages < 0) return 0;
+    int pos = 0;
+
+    if (tok->bos_id >= 0 && pos < max_tokens) {
+        out_tokens[pos++] = tok->bos_id;
+    }
+    for (int i = 0; i < num_messages && pos < max_tokens; ++i) {
+        const char* role = roles ? roles[i] : NULL;
+        const char* content = contents ? contents[i] : NULL;
+        if (!role || role[0] == '\0') continue;
+        pos = append_chat_turn(tok, role, content, 1, out_tokens, pos, max_tokens);
+    }
+    if (add_generation_prompt && pos < max_tokens) {
+        pos = append_chat_turn(tok, "assistant", NULL, 0, out_tokens, pos, max_tokens);
+    }
+    return pos;
+}
+
 TraceTokenizer* trace_tok_load(const char* bin_path) {
     if (!bin_path) return NULL;
     TraceTokenizer* tok = (TraceTokenizer*)malloc(sizeof(TraceTokenizer));
