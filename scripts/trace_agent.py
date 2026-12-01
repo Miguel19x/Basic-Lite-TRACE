@@ -37,16 +37,18 @@ from trace.tir import L3Encyclopedia, Sandbox, SandboxPolicy, SkillRouter, TIRTo
 from trace.tir.sandbox import DEFAULT_ALLOWED_COMMANDS
 
 _ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL | re.IGNORECASE)
-_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+_THINK_RE = re.compile(r"<think>.*?</think>?", re.DOTALL | re.IGNORECASE)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 _TOOL_CALL_RE = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL | re.IGNORECASE)
 
 
 def extract_answer_text(raw: str) -> str:
-    """Extrae el contenido de `<answer>...</answer>` o limpia etiquetas internas si falta cierre."""
+    """Extrae el contenido de `<answer>...</answer>` o limpia etiquetas internas (incluso `</think` sin `>`)."""
     matches = _ANSWER_RE.findall(raw)
     if matches:
         return matches[-1].strip()
     cleaned = _THINK_RE.sub("", raw)
+    cleaned = _THINK_UNCLOSED_RE.sub("", cleaned)
     cleaned = _TOOL_CALL_RE.sub("", cleaned)
     return cleaned.strip()
 

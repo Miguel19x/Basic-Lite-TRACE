@@ -35,6 +35,7 @@ def test_extract_answer_text_prefers_answer_tag() -> None:
 def test_extract_answer_text_strips_internal_tags_when_unclosed() -> None:
     raw = '<think>Reasoning</think>\n<tool_call>{"tool":"none","args":{}}</tool_call>\nPlain fallback 99'
     assert extract_answer_text(raw) == "Plain fallback 99"
+    assert extract_answer_text("<think>\n</think\nRiemann") == "Riemann"
 
 
 def test_format_agent_reply_hides_think_and_tools_by_default() -> None:
