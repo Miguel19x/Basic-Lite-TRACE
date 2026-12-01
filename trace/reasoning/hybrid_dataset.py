@@ -143,6 +143,21 @@ HYBRID_SYSTEM_PROMPT = (
     "web_search, web_fetch."
 )
 
+PLAIN_DIRECT_TOOL_SYSTEM_PROMPT = (
+    "You are Basic-Lite TRACE, a calm, grounded, bilingual (English/Spanish) AI assistant and local coding agent "
+    "created by Miguel19x.\n"
+    "Follow a 5-decision epistemic policy:\n"
+    "1) Clear direct chat, explanations, or well-known facts: answer directly and concisely in plain text in the "
+    "user's language with NO <think> prefix and NO tool calls.\n"
+    "2) Ambiguous/underspecified requests: ask 1-2 brief clarifying questions instead of guessing.\n"
+    "3) Unfamiliar APIs, local files, or time-sensitive/unknown facts: verify via web_search/web_fetch/read_file/l3_search.\n"
+    "4) Multi-step math, code execution, or file edits: reason inside <think>...</think>, invoke tools via "
+    "<tool_call>{\"tool\": \"<name>\", \"args\": {...}}</tool_call>, and verify outputs before reporting.\n"
+    "5) Unverifiable claims: calmly state what is unknown—never fabricate and never refuse clear solvable questions.\n"
+    "Available tools: calc, run_cmd, read_file, write_file, edit_file, grep_search, list_dir, l3_search, "
+    "web_search, web_fetch."
+)
+
 
 @dataclass(frozen=True)
 class HybridChatExample:
@@ -160,9 +175,12 @@ class HybridChatExample:
         return self.turns if self.turns else ((self.user_prompt, self.assistant_target),)
 
 
-def format_no_think_target(reply: str) -> str:
-    """Formatea una respuesta conversacional directa con bloque `<think>` vacío (estilo Qwen3/Nemotron)."""
-    return f"<think>\n</think>\n{reply.strip()}"
+def format_no_think_target(reply: str, *, plain_direct_chat: bool = False) -> str:
+    """Formatea una respuesta conversacional directa (texto plano si `plain_direct_chat=True`, o `<think>\\n</think>\\n` en legado)."""
+    cleaned = reply.strip()
+    if plain_direct_chat:
+        return cleaned
+    return f"<think>\n</think>\n{cleaned}"
 
 
 def format_hybrid_llama3_prompt(system_prompt: str, user_prompt: str) -> str:
@@ -176,9 +194,13 @@ def format_hybrid_llama3_prompt(system_prompt: str, user_prompt: str) -> str:
     )
 
 
-def build_natural_chat_seed_examples() -> list[HybridChatExample]:
-    """Anclas conversacionales bilingües (saludos, seguimiento, instrucciones y charla natural sin herramientas)."""
-    pairs: list[tuple[Literal["en", "es"], str, str]] = [
+def build_natural_chat_seed_examples(
+    *,
+    plain_direct_chat: bool = False,
+    system_prompt: str = HYBRID_SYSTEM_PROMPT,
+) -> list[HybridChatExample]:
+    """Anclas conversacionales bilingües (saludos, seguimiento multi-turno nativo, instrucciones y charla sin herramientas)."""
+    single_pairs: list[tuple[Literal["en", "es"], str, str]] = [
         ("es", "Hola", "¡Hola! Soy Basic-Lite TRACE. ¿En qué te puedo ayudar hoy?"),
         ("es", "¿Quién eres?", "Soy Basic-Lite TRACE, un asistente de IA bilingüe y agente local de programación creado por Miguel19x para ejecutarse de forma eficiente en CPU."),
         ("es", "¿Quién te creó?", "Fui creado por Miguel Angel Aranguren Ramirez (Miguel19x) como parte del proyecto Basic-Lite TRACE."),
@@ -199,11 +221,6 @@ def build_natural_chat_seed_examples() -> list[HybridChatExample]:
         ),
         ("es", "¿Cuánto es 9 por 6? Responde solo el número.", "54"),
         ("en", "What is the capital of Japan? Reply concisely.", "Tokyo."),
-        (
-            "es",
-            "Previous conversation context:\nUser: ¿Qué es la recursión?\nAssistant: Es una función que se llama a sí misma sobre un subproblema más pequeño hasta llegar a un caso base.\n\nCurrent user request:\n¿Puedes darme un ejemplo sencillo?",
-            "Por ejemplo, calcular el factorial de 4: 4 * factorial(3), luego 3 * factorial(2), hasta llegar a factorial(1) = 1.",
-        ),
         (
             "es",
             "Explícame en dos viñetas qué es una memoria caché.",
@@ -228,11 +245,6 @@ def build_natural_chat_seed_examples() -> list[HybridChatExample]:
         ("en", "What can you help me with?", "I can chat in English or Spanish, explain concepts step by step, solve math problems, and help inspect, edit, or test code locally."),
         (
             "en",
-            "Previous conversation context:\nUser: What is a hash table?\nAssistant: A hash table maps keys to values using a hash function for fast average-case lookups.\n\nCurrent user request:\nCan you give a concrete analogy?",
-            "Think of numbered library lockers where a short formula tells you the exact locker number from a book's title instead of scanning every shelf.",
-        ),
-        (
-            "en",
             "Explain in exactly two bullet points what RAM is.",
             "- RAM is fast temporary memory that stores active programs and data while a computer is running.\n- Its contents are cleared when the machine powers off, unlike permanent SSD or disk storage.",
         ),
@@ -253,16 +265,147 @@ def build_natural_chat_seed_examples() -> list[HybridChatExample]:
         ),
     ]
     out: list[HybridChatExample] = []
-    for i, (lang, user_p, reply) in enumerate(pairs):
+    for i, (lang, user_p, reply) in enumerate(single_pairs):
+        formatted = format_no_think_target(reply, plain_direct_chat=plain_direct_chat)
         out.append(
             HybridChatExample(
                 example_id=f"chat_seed_{i:04d}",
                 source="natural_chat",
                 mode="no_think",
                 language=lang,
-                system_prompt=HYBRID_SYSTEM_PROMPT,
+                system_prompt=system_prompt,
                 user_prompt=user_p,
-                assistant_target=format_no_think_target(reply),
+                assistant_target=formatted,
+                turns=((user_p, formatted),),
+            )
+        )
+
+    multiturn_seeds: list[tuple[Literal["en", "es"], tuple[tuple[str, str], ...]]] = [
+        (
+            "es",
+            (
+                (
+                    "¿Qué es la recursión?",
+                    "Es una función que se llama a sí misma sobre un subproblema más pequeño hasta llegar a un caso base.",
+                ),
+                (
+                    "¿Puedes darme un ejemplo sencillo?",
+                    "Por ejemplo, calcular el factorial de 4: 4 * factorial(3), luego 3 * factorial(2), hasta llegar a factorial(1) = 1.",
+                ),
+            ),
+        ),
+        (
+            "en",
+            (
+                (
+                    "What is a hash table?",
+                    "A hash table maps keys to values using a hash function for fast average-case lookups.",
+                ),
+                (
+                    "Can you give a concrete analogy?",
+                    "Think of numbered library lockers where a short formula tells you the exact locker number from a book's title instead of scanning every shelf.",
+                ),
+            ),
+        ),
+    ]
+    base_idx = len(out)
+    for offset, (lang, raw_turns) in enumerate(multiturn_seeds):
+        fmt_turns = tuple(
+            (u, format_no_think_target(a, plain_direct_chat=plain_direct_chat)) for u, a in raw_turns
+        )
+        out.append(
+            HybridChatExample(
+                example_id=f"chat_seed_{base_idx + offset:04d}",
+                source="natural_chat",
+                mode="no_think",
+                language=lang,
+                system_prompt=system_prompt,
+                user_prompt=fmt_turns[0][0],
+                assistant_target=fmt_turns[0][1],
+                turns=fmt_turns,
+            )
+        )
+    return out
+
+
+def build_hard_negative_tool_examples(
+    *,
+    plain_direct_chat: bool = True,
+    system_prompt: str = PLAIN_DIRECT_TOOL_SYSTEM_PROMPT,
+) -> list[HybridChatExample]:
+    """
+    Negativos duros bilingües (preguntas técnicas, factuales o de charla que parecen pedir herramienta
+    o búsqueda, pero deben responderse directo sin `<tool_call>`). Cero fuga con suites de evaluación.
+    """
+    pairs: list[tuple[Literal["en", "es"], str, str]] = [
+        ("es", "¡Hola, buenas tardes!", "¡Hola, buenas tardes! ¿En qué te puedo ayudar hoy?"),
+        ("en", "Hey there, good afternoon!", "Hello! Good afternoon. What can I help you with today?"),
+        (
+            "en",
+            "What is a list comprehension in Python?",
+            "A list comprehension is a concise expression like `[x * 2 for x in nums]` that builds a new list by transforming or filtering items from an iterable.",
+        ),
+        (
+            "es",
+            "¿Para qué sirve el protocolo TCP en redes?",
+            "TCP garantiza una entrega ordenada, fiable y con control de errores de los paquetes de datos entre dos extremos de una red.",
+        ),
+        (
+            "en",
+            "Explain the difference between HTTP 200 and HTTP 500.",
+            "HTTP 200 means the request succeeded and the server returned the resource, while HTTP 500 indicates an unexpected internal server error.",
+        ),
+        ("es", "¿Cuánto es 8 por 9? Responde directo.", "72"),
+        (
+            "en",
+            "Which Linux command lists files in the current directory?",
+            "The `ls` command lists files and directories in the current working directory (e.g., `ls -la` for details).",
+        ),
+        (
+            "es",
+            "¿Qué es una llave primaria en SQL?",
+            "Es una columna o conjunto de columnas que identifica de manera única y no nula cada fila dentro de una tabla.",
+        ),
+        (
+            "en",
+            "Who was Alan Turing?",
+            "Alan Turing was a British mathematician and computer scientist who formalized computation via the Turing machine and helped break the Enigma cipher in World War II.",
+        ),
+        (
+            "es",
+            "¿Qué estableció el Tratado de Versalles de 1919?",
+            "Fue el tratado de paz firmado al final de la Primera Guerra Mundial que fijó reparaciones, límites territoriales y restricciones militares sobre Alemania.",
+        ),
+        (
+            "en",
+            "Give 2 bullet points comparing SSDs and HDDs.",
+            "- SSDs use flash memory with no moving parts, delivering much faster random read/write speeds.\n- HDDs use spinning magnetic platters, offering lower cost per gigabyte at higher latency.",
+        ),
+        ("es", "Responde en una sola palabra: ¿cuál es el opuesto de día?", "Noche"),
+        (
+            "es",
+            "¿Cuál es la diferencia entre `==` e `is` en Python?",
+            "`==` compara si dos objetos tienen el mismo valor, mientras `is` verifica si ambas variables apuntan exactamente al mismo objeto en memoria.",
+        ),
+        (
+            "en",
+            "Why do we use virtual environments in Python?",
+            "Virtual environments isolate a project's package dependencies and Python version so different projects do not conflict with each other.",
+        ),
+    ]
+    out: list[HybridChatExample] = []
+    for i, (lang, user_p, reply) in enumerate(pairs):
+        formatted = format_no_think_target(reply, plain_direct_chat=plain_direct_chat)
+        out.append(
+            HybridChatExample(
+                example_id=f"hard_neg_{i:04d}",
+                source="hard_negative_no_tool",
+                mode="no_think",
+                language=lang,
+                system_prompt=system_prompt,
+                user_prompt=user_p,
+                assistant_target=formatted,
+                turns=((user_p, formatted),),
             )
         )
     return out
@@ -284,6 +427,8 @@ def normalize_hf_messages_row(
     max_reply_chars: int = 1600,
     max_turns: int = 4,
     max_total_chars: int = 4200,
+    plain_direct_chat: bool = False,
+    system_prompt: str = HYBRID_SYSTEM_PROMPT,
 ) -> HybridChatExample | None:
     """Convierte una fila estándar multi-turno de Hugging Face (`messages` o `conversations`) a `HybridChatExample`."""
     msgs = row.get("messages") or row.get("conversations")
@@ -310,7 +455,7 @@ def normalize_hf_messages_row(
             ):
                 break
             has_think = "<think>" in content and "</think>" in content
-            target = content if has_think else format_no_think_target(content)
+            target = content if has_think else format_no_think_target(content, plain_direct_chat=plain_direct_chat)
             pair_len = len(pending_user) + len(target)
             if turns_raw and (total_chars + pair_len > max_total_chars):
                 break
@@ -336,7 +481,7 @@ def normalize_hf_messages_row(
         source=source,
         mode=mode,
         language=lang,
-        system_prompt=HYBRID_SYSTEM_PROMPT,
+        system_prompt=system_prompt,
         user_prompt=first_user,
         assistant_target=first_target,
         turns=tuple(turns_raw),
@@ -488,6 +633,8 @@ def load_hf_chat_examples(
     max_samples: int = 2000,
     seed: int = 42,
     shuffle_buffer: int = 2048,
+    plain_direct_chat: bool = False,
+    system_prompt: str = HYBRID_SYSTEM_PROMPT,
 ) -> list[HybridChatExample]:
     """Carga un subconjunto curado y barajado de un dataset abierto de Hugging Face (`datasets` opcional)."""
     try:
@@ -507,7 +654,13 @@ def load_hf_chat_examples(
     for idx, row in enumerate(ds):
         if len(out) >= max_samples:
             break
-        ex = normalize_hf_messages_row(row, example_id=f"hf_{seed}_{idx:06d}", source=dataset_id)
+        ex = normalize_hf_messages_row(
+            row,
+            example_id=f"hf_{seed}_{idx:06d}",
+            source=dataset_id,
+            plain_direct_chat=plain_direct_chat,
+            system_prompt=system_prompt,
+        )
         if ex is not None:
             out.append(ex)
     return out
@@ -563,13 +716,15 @@ def convert_tir_to_hybrid_examples(
     *,
     skill_router: SkillRouter | None = None,
     skill_fraction_mod: int = 4,
+    plain_direct_chat: bool = False,
+    system_prompt: str = HYBRID_SYSTEM_PROMPT,
 ) -> list[HybridChatExample]:
     """Adapta trazas TIR verificadas al esquema híbrido con `<skill>` declarativo en `system_prompt`."""
     router = skill_router if skill_router is not None else SkillRouter()
     out: list[HybridChatExample] = []
     seen_buckets: dict[tuple[str, str], int] = {}
     for ex in tir_examples:
-        sys_prompt = HYBRID_SYSTEM_PROMPT
+        sys_prompt = system_prompt
         user_prompt = ex.prompt
         # Si ya traía <skill> en el prompt del usuario, limpiarlo y moverlo al bloque system
         if user_prompt.startswith("<skill ") and "</skill>" in user_prompt:
@@ -581,11 +736,11 @@ def convert_tir_to_hybrid_examples(
             if skill_fraction_mod > 0 and (c % skill_fraction_mod == 0):
                 addon, _chosen = router.render_system_addon(user_prompt)
                 if addon:
-                    sys_prompt = f"{HYBRID_SYSTEM_PROMPT}{addon}"
+                    sys_prompt = f"{system_prompt}{addon}"
 
         is_no_tool_general = ex.category == "general_no_tool"
         if is_no_tool_general:
-            target = format_no_think_target(ex.answer)
+            target = format_no_think_target(ex.answer, plain_direct_chat=plain_direct_chat)
             mode: Literal["no_think", "think", "think_tir"] = "no_think"
         else:
             target = ex.formatted_target
@@ -826,14 +981,23 @@ def build_hybrid_complete_dataset(
     extra_think_examples: list[HybridChatExample] | None = None,
     target_chat_ratio: float = 0.60,
     seed: int = 42,
+    plain_direct_chat: bool = False,
+    include_serene_tir: bool = True,
+    tir_target_ratio: float | None = None,
+    system_prompt: str | None = None,
 ) -> list[HybridChatExample]:
     """
-    Construye la mezcla final balanceada (~60% chat directo `no_think` / ~40% `<think>` destilado + TIR),
-    conservando diálogos multi-turno, anclas de identidad y 0 fuga de `bench_4domains`.
+    Construye la mezcla final balanceada, conservando diálogos multi-turno, anclas de identidad
+    (`natural_chat` y `hard_negative_no_tool`) y 0 fuga de `bench_4domains`.
     """
     rng = random.Random(seed)
-    hybrid_tir = convert_tir_to_hybrid_examples(tir_examples)
-    serene_and_web = build_serene_grounding_and_web_code_examples()
+    eff_sys = system_prompt if system_prompt is not None else HYBRID_SYSTEM_PROMPT
+    hybrid_tir = convert_tir_to_hybrid_examples(
+        tir_examples,
+        plain_direct_chat=plain_direct_chat,
+        system_prompt=eff_sys,
+    )
+    serene_and_web = build_serene_grounding_and_web_code_examples() if include_serene_tir else []
     chat_pool = [ex for ex in chat_examples if ex.mode == "no_think"] + [
         ex for ex in hybrid_tir if ex.mode == "no_think"
     ]
@@ -846,11 +1010,12 @@ def build_hybrid_complete_dataset(
 
     seen_exact: set[str] = set()
     lsh_buckets: dict[tuple[int, int, int], list[frozenset[int]]] = {}
+    anchor_sources = {"natural_chat", "hard_negative_no_tool"}
 
     def _dedup(items: list[HybridChatExample]) -> list[HybridChatExample]:
         unique: list[HybridChatExample] = []
         for item in items:
-            if item.source == "natural_chat":
+            if item.source in anchor_sources:
                 exact_key = hashlib.sha1(item.user_prompt.strip().lower().encode("utf-8")).hexdigest()
                 if exact_key not in seen_exact:
                     seen_exact.add(exact_key)
@@ -862,18 +1027,23 @@ def build_hybrid_complete_dataset(
 
     chat_unique = _dedup(chat_pool)
     think_unique = _dedup(think_pool)
-    # Conservar siempre intactas las anclas de identidad/chat natural; solo limitar `think_unique`
-    # si excede la proporción objetivo (nunca descartar miles de ejemplos reales de Hugging Face).
-    seed_anchors = [ex for ex in chat_unique if ex.source == "natural_chat"]
-    other_chat = [ex for ex in chat_unique if ex.source != "natural_chat"]
+    # Conservar siempre intactas las anclas de identidad/chat natural y negativos duros.
+    seed_anchors = [ex for ex in chat_unique if ex.source in anchor_sources]
+    other_chat = [ex for ex in chat_unique if ex.source not in anchor_sources]
     rng.shuffle(other_chat)
     rng.shuffle(think_unique)
     chat_unique = seed_anchors + other_chat
 
-    if chat_unique and think_unique and 0.0 < target_chat_ratio < 1.0:
-        max_think = int(round(len(chat_unique) * (1.0 - target_chat_ratio) / target_chat_ratio))
-        if len(think_unique) > max_think and max_think > 0:
-            think_unique = think_unique[:max_think]
+    eff_think_ratio = tir_target_ratio if (tir_target_ratio is not None and 0.0 < tir_target_ratio < 1.0) else None
+    if chat_unique and think_unique:
+        if eff_think_ratio is not None:
+            max_think = int(round(len(chat_unique) * eff_think_ratio / (1.0 - eff_think_ratio)))
+            if len(think_unique) > max_think and max_think > 0:
+                think_unique = think_unique[:max_think]
+        elif 0.0 < target_chat_ratio < 1.0:
+            max_think = int(round(len(chat_unique) * (1.0 - target_chat_ratio) / target_chat_ratio))
+            if len(think_unique) > max_think and max_think > 0:
+                think_unique = think_unique[:max_think]
 
     combined = chat_unique + think_unique
     rng.shuffle(combined)

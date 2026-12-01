@@ -35,6 +35,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from scripts.run_regression_gate import format_llama3_multiturn_prompt
 from scripts.train_phase5_sft_grpo import (
     build_tool_response_loss_mask,
     resolve_device_and_dtype,
@@ -43,11 +44,14 @@ from scripts.train_phase5_sft_grpo import (
     should_skip_zero_variance_grpo_step,
     should_stop_grpo_zero_var_streak,
 )
-from trace.eval.bench_4domains import _extract_json_object, grade_answer
+from trace.eval.bench_4domains import GenerationResult, _extract_json_object, grade_answer
+from trace.eval.regression_gate import PLAIN_BILINGUAL_SYSTEM_PROMPT, evaluate_regression_gate
 from trace.reasoning.dataset import build_verified_tir_dataset
 from trace.reasoning.hybrid_dataset import (
     HYBRID_SYSTEM_PROMPT,
+    PLAIN_DIRECT_TOOL_SYSTEM_PROMPT,
     HybridChatExample,
+    build_hard_negative_tool_examples,
     build_hybrid_complete_dataset,
     build_natural_chat_seed_examples,
     format_hybrid_llama3_prompt,
@@ -63,10 +67,12 @@ from trace.reasoning.rewards import (
     compute_grpo_advantages,
     score_epistemic_decision,
 )
+from trace.reasoning.rho_filter import filter_examples_offline
 from trace.reasoning.trainer import (
     enable_bitnet_qat_ste_on_lora,
     gather_token_logprobs,
     grpo_policy_loss,
+    gspo_policy_loss,
     sft_loss_on_completion,
 )
 from trace.tir import TIRToolRegistry
@@ -437,6 +443,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.30,
         help="Mezcla LoRA Soup exacta en pesos (0.0 desactiva; 0.30 mezcla 0.70 post-DPO/RLVR + 0.30 mejor SFT)",
     )
+    parser.add_argument(
+        "--stage",
+        choices=["legacy", "5a", "5b"],
+        default="legacy",
+        help="Perfil experimental: legacy (compatibilidad), 5a (SFT limpio sin think vacio/DPO/RLVR/soup), 5b (TIR calibrado + RHO offline + GSPO)",
+    )
+    parser.add_argument(
+        "--plain-direct-chat",
+        action="store_true",
+        help="Responde chat directo en texto plano sin prefijo think vacio (activado automaticamente en 5a y 5b)",
+    )
+    parser.add_argument(
+        "--tir-ratio",
+        type=float,
+        default=0.18,
+        help="Proporcion objetivo de trazas TIR en stage 5b (default: 0.18)",
+    )
+    parser.add_argument(
+        "--rho-keep-ratio",
+        type=float,
+        default=1.0,
+        help="Fraccion conservada por filtro offline de densidad/error reducible (default 1.0 en legacy; 0.75 en 5b)",
+    )
+    parser.add_argument(
+        "--rl-algo",
+        choices=["gspo", "grpo"],
+        default="gspo",
+        help="Objetivo RL en etapa 3: gspo (ratio por secuencia) o grpo (ratio por token)",
+    )
+    parser.add_argument(
+        "--run-bf16-gate-out",
+        default="",
+        help="Ruta JSON opcional para correr el Gate Dual de 32 prompts sobre el modelo BF16 fusionado al terminar",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--max-wall-hours", type=float, default=6.0)
@@ -444,22 +484,116 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def resolve_stage_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Resuelve de forma determinista los hiperparámetros efectivos para `legacy`, `5a` o `5b`."""
+    stage = str(getattr(args, "stage", "legacy"))
+    if stage == "5a":
+        return {
+            "stage": "5a",
+            "system_prompt": PLAIN_BILINGUAL_SYSTEM_PROMPT,
+            "plain_direct_chat": True,
+            "include_serene_tir": False,
+            "add_hard_negatives": False,
+            "aya_es_samples": 0,
+            "openthoughts_samples": 0,
+            "num_math": 0,
+            "num_code": 0,
+            "num_factual": 0,
+            "dpo_steps": 0,
+            "rlvr_steps": 0,
+            "on_policy_dpo_max_steps": 0,
+            "soup_alpha": 0.0,
+            "lora_r": min(int(args.lora_r), 16),
+            "lora_alpha": min(int(args.lora_alpha), 32),
+            "tir_target_ratio": None,
+            "rho_keep_ratio": float(args.rho_keep_ratio),
+            "rl_algo": str(args.rl_algo),
+        }
+    if stage == "5b":
+        eff_rho = 0.75 if float(args.rho_keep_ratio) >= 1.0 else float(args.rho_keep_ratio)
+        return {
+            "stage": "5b",
+            "system_prompt": PLAIN_DIRECT_TOOL_SYSTEM_PROMPT,
+            "plain_direct_chat": True,
+            "include_serene_tir": True,
+            "add_hard_negatives": True,
+            "aya_es_samples": 0,
+            "openthoughts_samples": int(args.openthoughts_samples),
+            "num_math": int(args.num_math),
+            "num_code": int(args.num_code),
+            "num_factual": int(args.num_factual),
+            "dpo_steps": 0,
+            "rlvr_steps": int(args.rlvr_steps),
+            "on_policy_dpo_max_steps": int(args.on_policy_dpo_max_steps),
+            "soup_alpha": 0.0,
+            "lora_r": min(int(args.lora_r), 16),
+            "lora_alpha": min(int(args.lora_alpha), 32),
+            "tir_target_ratio": float(args.tir_ratio),
+            "rho_keep_ratio": eff_rho,
+            "rl_algo": str(args.rl_algo),
+        }
+    return {
+        "stage": "legacy",
+        "system_prompt": HYBRID_SYSTEM_PROMPT,
+        "plain_direct_chat": bool(getattr(args, "plain_direct_chat", False)),
+        "include_serene_tir": True,
+        "add_hard_negatives": False,
+        "aya_es_samples": int(args.aya_es_samples),
+        "openthoughts_samples": int(args.openthoughts_samples),
+        "num_math": int(args.num_math),
+        "num_code": int(args.num_code),
+        "num_factual": int(args.num_factual),
+        "dpo_steps": int(args.dpo_steps),
+        "rlvr_steps": int(args.rlvr_steps),
+        "on_policy_dpo_max_steps": int(args.on_policy_dpo_max_steps),
+        "soup_alpha": float(args.soup_alpha),
+        "lora_r": int(args.lora_r),
+        "lora_alpha": int(args.lora_alpha),
+        "tir_target_ratio": None,
+        "rho_keep_ratio": float(args.rho_keep_ratio),
+        "rl_algo": str(args.rl_algo),
+    }
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
+    cfg = resolve_stage_config(args)
     t0 = time.perf_counter()
 
-    tir_examples = build_verified_tir_dataset(
-        num_math=args.num_math,
-        num_code=args.num_code,
-        num_factual=args.num_factual,
-        general_ratio=0.15,
-        seed=args.seed,
+    tir_examples = (
+        build_verified_tir_dataset(
+            num_math=cfg["num_math"],
+            num_code=cfg["num_code"],
+            num_factual=cfg["num_factual"],
+            general_ratio=0.15,
+            seed=args.seed,
+        )
+        if (cfg["num_math"] > 0 or cfg["num_code"] > 0 or cfg["num_factual"] > 0)
+        else []
     )
-    chat_pool: list[HybridChatExample] = build_natural_chat_seed_examples()
+    chat_pool: list[HybridChatExample] = build_natural_chat_seed_examples(
+        plain_direct_chat=cfg["plain_direct_chat"],
+        system_prompt=cfg["system_prompt"],
+    )
+    if cfg["add_hard_negatives"]:
+        chat_pool.extend(
+            build_hard_negative_tool_examples(
+                plain_direct_chat=cfg["plain_direct_chat"],
+                system_prompt=cfg["system_prompt"],
+            )
+        )
     extra_think_pool: list[HybridChatExample] = []
     if not args.dry_run:
         if args.tulu_samples > 0:
-            chat_pool.extend(load_hf_chat_examples("allenai/tulu-3-sft-mixture", max_samples=args.tulu_samples, seed=args.seed))
+            chat_pool.extend(
+                load_hf_chat_examples(
+                    "allenai/tulu-3-sft-mixture",
+                    max_samples=args.tulu_samples,
+                    seed=args.seed,
+                    plain_direct_chat=cfg["plain_direct_chat"],
+                    system_prompt=cfg["system_prompt"],
+                )
+            )
         if args.smoltalk_samples > 0:
             chat_pool.extend(
                 load_hf_chat_examples(
@@ -467,14 +601,24 @@ def main(argv: list[str] | None = None) -> None:
                     config_name="all",
                     max_samples=args.smoltalk_samples,
                     seed=args.seed + 1,
+                    plain_direct_chat=cfg["plain_direct_chat"],
+                    system_prompt=cfg["system_prompt"],
                 )
             )
         if args.code_samples > 0:
-            chat_pool.extend(load_hf_chat_examples("m-a-p/Code-Feedback", max_samples=args.code_samples, seed=args.seed + 2))
-        if args.aya_es_samples > 0:
-            chat_pool.extend(load_hf_aya_spanish_examples(max_samples=args.aya_es_samples, seed=args.seed + 3))
-        if args.openthoughts_samples > 0:
-            extra_think_pool.extend(load_hf_openthoughts_examples(max_samples=args.openthoughts_samples, seed=args.seed + 4))
+            chat_pool.extend(
+                load_hf_chat_examples(
+                    "m-a-p/Code-Feedback",
+                    max_samples=args.code_samples,
+                    seed=args.seed + 2,
+                    plain_direct_chat=cfg["plain_direct_chat"],
+                    system_prompt=cfg["system_prompt"],
+                )
+            )
+        if cfg["aya_es_samples"] > 0:
+            chat_pool.extend(load_hf_aya_spanish_examples(max_samples=cfg["aya_es_samples"], seed=args.seed + 3))
+        if cfg["openthoughts_samples"] > 0:
+            extra_think_pool.extend(load_hf_openthoughts_examples(max_samples=cfg["openthoughts_samples"], seed=args.seed + 4))
 
     examples = build_hybrid_complete_dataset(
         chat_pool,
@@ -482,7 +626,22 @@ def main(argv: list[str] | None = None) -> None:
         extra_think_examples=extra_think_pool,
         target_chat_ratio=args.chat_ratio,
         seed=args.seed,
+        plain_direct_chat=cfg["plain_direct_chat"],
+        include_serene_tir=cfg["include_serene_tir"],
+        tir_target_ratio=cfg["tir_target_ratio"],
+        system_prompt=cfg["system_prompt"],
     )
+    rho_filter_stats: dict[str, Any] = {
+        "input_count": len(examples),
+        "kept_count": len(examples),
+        "dropped_count": 0,
+        "keep_ratio": cfg["rho_keep_ratio"],
+    }
+    if 0.0 < cfg["rho_keep_ratio"] < 1.0:
+        examples, rho_filter_stats = filter_examples_offline(
+            examples,
+            keep_ratio=cfg["rho_keep_ratio"],
+        )
     train_examples, val_examples = split_hybrid_train_val(examples)
 
     if args.dry_run:
@@ -490,11 +649,15 @@ def main(argv: list[str] | None = None) -> None:
             json.dumps(
                 {
                     "mode": "dry_run",
+                    "stage": cfg["stage"],
+                    "plain_direct_chat": cfg["plain_direct_chat"],
+                    "rl_algo": cfg["rl_algo"],
                     "total_examples": len(examples),
                     "train_examples": len(train_examples),
                     "val_examples": len(val_examples),
                     "no_think_count": sum(1 for e in examples if e.mode == "no_think"),
                     "think_count": sum(1 for e in examples if e.mode != "no_think"),
+                    "rho_filter_stats": rho_filter_stats,
                     "elapsed_sec": round(time.perf_counter() - t0, 3),
                 },
                 indent=2,
@@ -520,8 +683,8 @@ def main(argv: list[str] | None = None) -> None:
         model.enable_input_require_grads()
 
     lora_cfg = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_alpha,
+        r=cfg["lora_r"],
+        lora_alpha=cfg["lora_alpha"],
         lora_dropout=0.05,
         bias="none",
         task_type="CAUSAL_LM",
@@ -585,7 +748,7 @@ def main(argv: list[str] | None = None) -> None:
 
     sft_best_lora_state = (
         snapshot_lora_state(model)
-        if (args.dpo_steps > 0 or args.rlvr_steps > 0 or args.soup_alpha > 0.0)
+        if (cfg["dpo_steps"] > 0 or cfg["rlvr_steps"] > 0 or cfg["soup_alpha"] > 0.0)
         else None
     )
 
@@ -605,7 +768,7 @@ def main(argv: list[str] | None = None) -> None:
         for p_txt, chosen_txt, rej_txt in pairs:
             if len(valid_items) >= max_steps:
                 break
-            chat_p = format_hybrid_llama3_prompt(HYBRID_SYSTEM_PROMPT, p_txt)
+            chat_p = format_hybrid_llama3_prompt(cfg["system_prompt"], p_txt)
             p_ids = tokenizer.encode(chat_p, add_special_tokens=False)
             c_ids, _, c_mask = build_tool_response_loss_mask(
                 tokenizer, p_ids, chosen_txt, args.max_seq_len, stop_id=stop_id
@@ -675,14 +838,14 @@ def main(argv: list[str] | None = None) -> None:
         return metrics_out
 
     dpo_metrics: list[dict[str, float]] = []
-    if args.dpo_steps > 0 and not sft_res["stopped_early_wall_budget"] and _within_wall_budget():
+    if cfg["dpo_steps"] > 0 and not sft_res["stopped_early_wall_budget"] and _within_wall_budget():
         prefs = load_ultrafeedback_prefs(
-            max_pairs=max(64, args.dpo_steps),
+            max_pairs=max(64, cfg["dpo_steps"]),
             min_chosen_score=args.min_dpo_chosen_score,
             min_score_margin=args.min_dpo_margin,
             seed=args.seed,
         )
-        dpo_metrics = _run_dpo_pairs(prefs, args.dpo_steps, "DPO")
+        dpo_metrics = _run_dpo_pairs(prefs, cfg["dpo_steps"], "DPO")
 
     # 3. Etapa opcional RLVR epistémico sobre GSM8K real + TIR intercalados 50/50 + minería on-policy
     rlvr_metrics: list[dict[str, float]] = []
@@ -692,7 +855,7 @@ def main(argv: list[str] | None = None) -> None:
     rlvr_skipped = 0
     rlvr_stopped_early = False
     rlvr_pool: list[tuple[str, str, str, bool]] = []
-    if args.rlvr_steps > 0 and not sft_res["stopped_early_wall_budget"] and _within_wall_budget():
+    if cfg["rlvr_steps"] > 0 and not sft_res["stopped_early_wall_budget"] and _within_wall_budget():
         gsm_items = (
             load_hf_gsm8k_rlvr_problems(max_samples=args.rlvr_gsm8k_samples, seed=args.seed)
             if args.rlvr_gsm8k_samples > 0
@@ -706,16 +869,16 @@ def main(argv: list[str] | None = None) -> None:
             tir_items.append((clean_p, ex.answer, ex.formatted_target))
         rlvr_pool = interleave_rlvr_pools(gsm_items, tir_items, seed=args.seed)
 
-    if args.rlvr_steps > 0 and rlvr_pool and not sft_res["stopped_early_wall_budget"] and _within_wall_budget():
+    if cfg["rlvr_steps"] > 0 and rlvr_pool and not sft_res["stopped_early_wall_budget"] and _within_wall_budget():
         reg_calc = TIRToolRegistry()
         rlvr_opt = torch.optim.AdamW(trainable_params, lr=args.dpo_lr, weight_decay=0.01)
         pad_id = int(tokenizer.pad_token_id)
         zero_streak = 0
-        for step in range(args.rlvr_steps):
+        for step in range(cfg["rlvr_steps"]):
             if not _within_wall_budget():
                 break
             clean_prompt, expected_ans, ref_chosen, is_tir_item = rlvr_pool[step % len(rlvr_pool)]
-            p_ids = tokenizer.encode(format_hybrid_llama3_prompt(HYBRID_SYSTEM_PROMPT, clean_prompt), add_special_tokens=False)
+            p_ids = tokenizer.encode(format_hybrid_llama3_prompt(cfg["system_prompt"], clean_prompt), add_special_tokens=False)
             p_tensor = torch.tensor([p_ids], dtype=torch.long, device=device)
             p_mask = torch.ones_like(p_tensor)
             p_len = len(p_ids)
@@ -765,7 +928,7 @@ def main(argv: list[str] | None = None) -> None:
             if (
                 failed_sample is not None
                 and clean_prompt not in mined_prompts_seen
-                and len(mined_on_policy_pairs) < max(0, args.on_policy_dpo_max_steps)
+                and len(mined_on_policy_pairs) < max(0, cfg["on_policy_dpo_max_steps"])
             ):
                 chosen_for_dpo = best_passing_sample if best_passing_sample is not None else ref_chosen
                 if chosen_for_dpo != failed_sample:
@@ -808,7 +971,8 @@ def main(argv: list[str] | None = None) -> None:
             rlvr_opt.zero_grad(set_to_none=True)
             with _autocast_ctx():
                 log_new = gather_token_logprobs(model(input_ids=gen_out).logits, gen_out)
-                loss, m = grpo_policy_loss(log_new, log_old, log_ref, adv_t, comp_mask, kl_beta=0.04)
+                rl_loss_fn = gspo_policy_loss if cfg["rl_algo"] == "gspo" else grpo_policy_loss
+                loss, m = rl_loss_fn(log_new, log_old, log_ref, adv_t, comp_mask, kl_beta=0.04)
             if not math.isfinite(m["loss"]):
                 rlvr_opt.zero_grad(set_to_none=True)
                 print(f"[RLVR ABORT] Pérdida no finita en paso {step + 1}; conservando pesos previos.", flush=True)
@@ -824,16 +988,16 @@ def main(argv: list[str] | None = None) -> None:
         if backend == "cuda":
             torch.cuda.empty_cache()
 
-        if mined_on_policy_pairs and args.on_policy_dpo_max_steps > 0 and _within_wall_budget():
+        if mined_on_policy_pairs and cfg["on_policy_dpo_max_steps"] > 0 and _within_wall_budget():
             on_policy_dpo_metrics = _run_dpo_pairs(
                 mined_on_policy_pairs,
-                args.on_policy_dpo_max_steps,
+                cfg["on_policy_dpo_max_steps"],
                 "ON-POLICY DPO",
             )
 
     post_sft_updated = bool(dpo_metrics or rlvr_metrics or on_policy_dpo_metrics)
     soup_applied = (
-        apply_exact_lora_weight_soup(model, sft_best_lora_state, alpha=args.soup_alpha)
+        apply_exact_lora_weight_soup(model, sft_best_lora_state, alpha=cfg["soup_alpha"])
         if post_sft_updated
         else False
     )
@@ -851,10 +1015,68 @@ def main(argv: list[str] | None = None) -> None:
         )
     tokenizer.save_pretrained(str(out_dir))
 
+    bf16_gate_summary: dict[str, Any] = {}
+    if getattr(args, "run_bf16_gate_out", "").strip():
+        class _InMemoryBF16GateBackend:
+            def __init__(self) -> None:
+                self.conversation_history: list[tuple[str, str]] = []
+
+            def generate(self, prompt: str, *, max_new_tokens: int, json_constrained: bool = False) -> GenerationResult:  # noqa: ARG002
+                formatted = format_llama3_multiturn_prompt(
+                    PLAIN_BILINGUAL_SYSTEM_PROMPT,
+                    self.conversation_history,
+                    prompt,
+                )
+                in_ids = tokenizer.encode(formatted, add_special_tokens=False)
+                x = torch.tensor([in_ids], dtype=torch.long, device=device)
+                mask = torch.ones_like(x)
+                model.eval()
+                if hasattr(model, "gradient_checkpointing_disable"):
+                    model.gradient_checkpointing_disable()
+                model.config.use_cache = True
+                with torch.no_grad():
+                    out_t = model.generate(
+                        input_ids=x,
+                        attention_mask=mask,
+                        max_new_tokens=max_new_tokens,
+                        do_sample=False,
+                        use_cache=True,
+                        pad_token_id=int(tokenizer.pad_token_id),
+                        eos_token_id=stop_id,
+                    )
+                gen_ids = out_t[0, len(in_ids) :].detach().cpu().tolist()
+                if gen_ids and gen_ids[-1] == stop_id:
+                    gen_ids = gen_ids[:-1]
+                return GenerationResult(
+                    text=tokenizer.decode(gen_ids, skip_special_tokens=True),
+                    tokens_generated=len(gen_ids),
+                )
+
+        gate_rep = evaluate_regression_gate(_InMemoryBF16GateBackend(), max_new_tokens=192)
+        gate_rep["backend"] = "hf-bf16-in-memory"
+        gate_rep["artifact"] = str(out_dir)
+        gate_rep["system_mode"] = "plain"
+        gate_rep["decoding"] = "greedy_rep1.0"
+        gate_path = Path(args.run_bf16_gate_out.strip())
+        gate_path.parent.mkdir(parents=True, exist_ok=True)
+        gate_path.write_text(json.dumps(gate_rep, indent=2, ensure_ascii=False), encoding="utf-8")
+        bf16_gate_summary = {
+            "passed_count": gate_rep["passed_count"],
+            "num_prompts": gate_rep["num_prompts"],
+            "overall_pass_rate": gate_rep["overall_pass_rate"],
+            "tag_corruption_rate": gate_rep["tag_corruption_rate"],
+            "spurious_tool_call_rate": gate_rep["spurious_tool_call_rate"],
+            "json_out": str(gate_path),
+        }
+
     print(
         json.dumps(
             {
                 "backend": "hf-2b-phase55",
+                "stage": cfg["stage"],
+                "plain_direct_chat": cfg["plain_direct_chat"],
+                "rl_algo": cfg["rl_algo"],
+                "rho_filter_stats": rho_filter_stats,
                 "sft_steps_completed": int(sft_res["steps_completed"]),
                 "sft_best_val_loss": sft_res["best_val_loss"],
                 "sft_best_step": int(sft_res["best_step"]),
@@ -866,8 +1088,9 @@ def main(argv: list[str] | None = None) -> None:
                 "rlvr_stopped_early_zero_var": rlvr_stopped_early,
                 "on_policy_dpo_steps": len(on_policy_dpo_metrics),
                 "lora_soup_applied": soup_applied,
-                "soup_alpha": args.soup_alpha,
+                "soup_alpha": cfg["soup_alpha"],
                 "rlvr_last_metrics": rlvr_metrics[-1] if rlvr_metrics else {},
+                "bf16_gate_summary": bf16_gate_summary,
                 "saved_dir": str(out_dir),
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
             },

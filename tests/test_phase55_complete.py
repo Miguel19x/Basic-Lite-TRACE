@@ -21,6 +21,7 @@ from scripts.train_phase55_complete import (
     compute_dpo_loss,
     interleave_rlvr_pools,
     normalize_ultrafeedback_pref_row,
+    resolve_stage_config,
     score_epistemic_rlvr_completion,
     snapshot_lora_state,
     split_hybrid_train_val,
@@ -32,6 +33,7 @@ from scripts.train_phase55_complete import (
 from trace.eval.bench_4domains import GenerationResult
 from trace.reasoning.hybrid_dataset import (
     HybridChatExample,
+    build_hard_negative_tool_examples,
     build_hybrid_complete_dataset,
     build_natural_chat_seed_examples,
     is_clean_assistant_response,
@@ -39,6 +41,7 @@ from trace.reasoning.hybrid_dataset import (
     normalize_gsm8k_row,
     normalize_hf_messages_row,
     normalize_openthoughts_row,
+    verify_no_hybrid_bench4b_leakage,
 )
 
 
@@ -334,3 +337,42 @@ def test_ultrafeedback_judge_score_filter_and_exact_lora_weight_soup() -> None:
     assert args.rlvr_gsm8k_samples == 128
     assert args.rlvr_max_new_tokens == 320
     assert args.on_policy_dpo_max_steps == 24
+
+
+def test_stage_5a_5b_configs_hard_negatives_and_plain_direct_chat() -> None:
+    parser = build_phase55_parser()
+    cfg_leg = resolve_stage_config(parser.parse_args([]))
+    assert cfg_leg["stage"] == "legacy"
+    assert cfg_leg["plain_direct_chat"] is False
+    assert cfg_leg["soup_alpha"] == 0.30
+
+    cfg_5a = resolve_stage_config(parser.parse_args(["--stage", "5a"]))
+    assert cfg_5a["stage"] == "5a"
+    assert cfg_5a["plain_direct_chat"] is True
+    assert cfg_5a["include_serene_tir"] is False
+    assert cfg_5a["aya_es_samples"] == 0
+    assert cfg_5a["dpo_steps"] == 0
+    assert cfg_5a["rlvr_steps"] == 0
+    assert cfg_5a["soup_alpha"] == 0.0
+    assert cfg_5a["lora_r"] <= 16
+
+    cfg_5b = resolve_stage_config(parser.parse_args(["--stage", "5b"]))
+    assert cfg_5b["stage"] == "5b"
+    assert cfg_5b["plain_direct_chat"] is True
+    assert cfg_5b["add_hard_negatives"] is True
+    assert cfg_5b["tir_target_ratio"] == pytest.approx(0.18)
+    assert cfg_5b["soup_alpha"] == 0.0
+    assert cfg_5b["rho_keep_ratio"] == pytest.approx(0.75)
+    assert cfg_5b["rl_algo"] == "gspo"
+
+    hard_negs = build_hard_negative_tool_examples()
+    assert len(hard_negs) >= 12
+    assert {ex.language for ex in hard_negs} == {"en", "es"}
+    assert all("<tool_call>" not in ex.assistant_target for ex in hard_negs)
+    assert all("<think>" not in ex.assistant_target for ex in hard_negs)
+    assert verify_no_hybrid_bench4b_leakage(hard_negs) is True
+
+    seeds_plain = build_natural_chat_seed_examples(plain_direct_chat=True)
+    ds_5a = build_hybrid_complete_dataset(seeds_plain, [], plain_direct_chat=True, include_serene_tir=False, seed=42)
+    assert len(ds_5a) == len(seeds_plain)
+    assert all("<think>" not in ex.assistant_target for ex in ds_5a)

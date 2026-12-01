@@ -183,6 +183,48 @@ def grpo_policy_loss(
     return loss, metrics
 
 
+def gspo_policy_loss(
+    log_probs_new: torch.Tensor,
+    log_probs_old: torch.Tensor,
+    log_probs_ref: torch.Tensor,
+    advantages: torch.Tensor,
+    completion_mask: torch.Tensor,
+    *,
+    clip_eps: float = 0.2,
+    kl_beta: float = 0.04,
+    defer_metrics: bool = False,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """
+    Objetivo GSPO (Group Sequence Policy Optimization):
+      Aplica el ratio de importancia normalizado por longitud a nivel de **secuencia completa**,
+      evitando la inestabilidad por cambio de rutas token-a-token en MoE y reduciendo varianza en RLVR.
+    """
+    mask = completion_mask.float()
+    seq_len = mask.sum(dim=-1).clamp_min(1.0)
+    seq_log_ratio = ((log_probs_new - log_probs_old) * mask).sum(dim=-1) / seq_len
+    seq_ratio = torch.exp(seq_log_ratio.clamp(-10.0, 10.0))
+
+    surr1 = seq_ratio * advantages
+    surr2 = torch.clamp(seq_ratio, 1.0 - clip_eps, 1.0 + clip_eps) * advantages
+    seq_valid = (mask.sum(dim=-1) > 0).float()
+    policy_loss = -(torch.minimum(surr1, surr2) * seq_valid).sum() / seq_valid.sum().clamp_min(1.0)
+
+    log_ref_diff = (log_probs_ref - log_probs_new).clamp(-20.0, 20.0)
+    kl_per_tok = torch.exp(log_ref_diff) - log_ref_diff - 1.0
+    kl_mean_t = ((kl_per_tok * mask).sum() / mask.sum().clamp_min(1.0)).detach()
+    loss = policy_loss + kl_beta * kl_mean_t
+    ratio_mean_t = ((seq_ratio * seq_valid).sum() / seq_valid.sum().clamp_min(1.0)).detach()
+
+    if defer_metrics:
+        return loss, {"loss": loss.detach(), "kl_mean": kl_mean_t, "ratio_mean": ratio_mean_t}
+
+    return loss, {
+        "loss": float(loss.detach().item()),
+        "kl_mean": float(kl_mean_t.item()),
+        "ratio_mean": float(ratio_mean_t.item()),
+    }
+
+
 def score_group_completions(
     completions: list[str],
     expected_answer: str,
